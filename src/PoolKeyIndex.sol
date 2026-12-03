@@ -34,10 +34,13 @@ contract PoolKeyIndex is UsesCore {
     /// @return inserted True if the pool key was newly inserted, false if it was already registered
     function register(PoolKey memory poolKey) public returns (bool inserted) {
         PoolId poolId = poolKey.toPoolId();
-        if (!CORE.poolState(poolId).isInitialized()) revert ICore.PoolNotInitialized();
 
+        // Only initialized pools are ever stored and Core never clears a pool's state, so a key that is already
+        // registered needs no second read of Core.
         inserted = !isRegistered(poolId);
         if (inserted) {
+            if (!CORE.poolState(poolId).isInitialized()) revert ICore.PoolNotInitialized();
+
             poolKeyById[poolId] = poolKey;
             poolIds.push(poolId);
             tokenPoolIds[poolKey.token0].push(poolId);

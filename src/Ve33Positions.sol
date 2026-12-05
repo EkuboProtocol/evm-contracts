@@ -159,22 +159,45 @@ contract Ve33Positions is UsesCore, PayableMulticallable, BaseLocker, BaseNonfun
         uint128 maxAmount1,
         uint128 minLiquidity
     ) public payable authorizedForNft(id) returns (uint128 liquidity, uint128 amount0, uint128 amount1) {
-        (liquidity, amount0, amount1) = abi.decode(
-            lock(
-                abi.encode(
-                    CALL_TYPE_DEPOSIT,
-                    msg.sender,
-                    id,
-                    poolKey,
-                    tickLower,
-                    tickUpper,
-                    maxAmount0,
-                    maxAmount1,
-                    minLiquidity
-                )
-            ),
-            (uint128, uint128, uint128)
-        );
+        (liquidity, amount0, amount1) =
+            _lockDeposit(id, poolKey, tickLower, tickUpper, maxAmount0, maxAmount1, minLiquidity);
+    }
+
+    function _lockDeposit(
+        uint256 id,
+        PoolKey memory poolKey,
+        int32 tickLower,
+        int32 tickUpper,
+        uint128 maxAmount0,
+        uint128 maxAmount1,
+        uint128 minLiquidity
+    ) private returns (uint128 liquidity, uint128 amount0, uint128 amount1) {
+        address target = address(ACCOUNTANT);
+        assembly ("memory-safe") {
+            let free := mload(0x40)
+            // lock() selector followed by the existing eleven ABI words.
+            mstore(free, shl(224, 0xf83d08ba))
+            mstore(add(free, 4), CALL_TYPE_DEPOSIT)
+            mstore(add(free, 36), caller())
+            mstore(add(free, 68), id)
+            mcopy(add(free, 100), poolKey, 96)
+            mstore(add(free, 196), tickLower)
+            mstore(add(free, 228), tickUpper)
+            mstore(add(free, 260), maxAmount0)
+            mstore(add(free, 292), maxAmount1)
+            mstore(add(free, 324), minLiquidity)
+
+            if iszero(call(gas(), target, 0, free, 356, free, 96)) {
+                returndatacopy(free, 0, returndatasize())
+                revert(free, returndatasize())
+            }
+
+            liquidity := mload(free)
+            amount0 := mload(add(free, 32))
+            amount1 := mload(add(free, 64))
+            // Preserve abi.decode: require three canonical uint128 words and allow trailing data.
+            if or(lt(returndatasize(), 96), shr(128, or(or(liquidity, amount0), amount1))) { revert(0, 0) }
+        }
     }
 
     /// @notice Withdraws liquidity principal from a Ve33 position.

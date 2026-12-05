@@ -153,7 +153,7 @@ contract DeployAll is Script {
         deployIfNeeded(
             abi.encodePacked(type(PoolKeyIndex).creationCode, abi.encode(core)),
             DEPLOYMENT_SALT,
-            0x6073Bd57346a09a755FF1F3B8Ee6871A291ac9B8,
+            0x78214df7971cf53735095EC16624032731478eEC,
             "PoolKeyIndex"
         );
         deployIfNeeded(

@@ -20,6 +20,9 @@ import {TokenDataFetcher} from "../src/lens/TokenDataFetcher.sol";
 import {BoostedFeesDataFetcher} from "../src/lens/BoostedFeesDataFetcher.sol";
 import {ManualPoolBooster} from "../src/ManualPoolBooster.sol";
 import {PoolKeyIndex} from "../src/PoolKeyIndex.sol";
+import {ZeroSeedLaunch, zeroSeedLaunchCallPoints} from "../src/extensions/ZeroSeedLaunch.sol";
+import {ZeroSeedLaunchPeriphery} from "../src/ZeroSeedLaunchPeriphery.sol";
+import {IZeroSeedLaunch} from "../src/interfaces/extensions/IZeroSeedLaunch.sol";
 
 address constant DETERMINISTIC_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
@@ -209,6 +212,22 @@ contract DeployAll is Script {
             DEPLOYMENT_SALT,
             0x50DabB063ab0B62a33abf49f1357f0981cec241F,
             "BoostedFeesDataFetcher"
+        );
+
+        (address launchAddress,) = deployExtension(
+            abi.encodePacked(type(ZeroSeedLaunch).creationCode, abi.encode(core)),
+            DEPLOYMENT_SALT,
+            zeroSeedLaunchCallPoints(),
+            0x517621Ea1bf51F31826819b118fa4dfEb4D198D2,
+            "ZeroSeedLaunch"
+        );
+        deployIfNeeded(
+            abi.encodePacked(
+                type(ZeroSeedLaunchPeriphery).creationCode, abi.encode(core, IZeroSeedLaunch(launchAddress))
+            ),
+            DEPLOYMENT_SALT,
+            0x52378E3Cf26554bc83bBA4fa9ADe6d70Cfa23921,
+            "ZeroSeedLaunchPeriphery"
         );
 
         vm.stopBroadcast();

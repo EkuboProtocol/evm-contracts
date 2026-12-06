@@ -1,6 +1,6 @@
 # Zero-seed launch deployment
 
-This source is deployed on Robinhood Chain (chain ID **4663**) against canonical Core. Deployments of earlier revisions are unchanged and keep their own ABIs; never attach this ABI to another address.
+This source was first deployed on Robinhood Chain (chain ID **4663**) against canonical Core; the block, transactions and Sourcify links below refer to that deployment. `script/DeployAll.s.sol` deploys the same bytes at the same addresses on every chain with canonical Core, and has done so on chains 1, 10, 56, 100, 130, 137, 143, 480, 4326, 8453, 42161, 57073 and 99901 (see `broadcast/DeployAll.s.sol/<chainId>/`). Deployments of earlier revisions are unchanged and keep their own ABIs; never attach this ABI to another address.
 
 ## Deployed contracts
 

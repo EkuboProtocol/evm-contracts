@@ -26,8 +26,13 @@ struct LevelDepth {
 
 /// @title Limit Orders Data Fetcher
 /// @notice Returns the depth, the best live levels and take quotes for the books of the LimitOrders contract
-/// @dev The book keeps no cached best level, so the best level of a side is found by scanning its bitmap. A scan
-///      of the whole level range reads up to 6,934 words per side, which is meant for eth_call only.
+/// @dev The book keeps no cached best level, so the best level of a side is found by scanning its bitmap, one
+///      storage word per 256 levels at about 2,700 gas each: up to 6,934 words and about 18.6 million gas for
+///      the whole level range of one side. This is meant for eth_call only. getBestLevels and getDepth scan the
+///      asks up from the lowest level and the bids down from the highest, which adds up to at least the whole
+///      range once for any book: more than the 2^24 gas limit of a transaction, which some RPC endpoints apply
+///      to calls as well. A caller that cannot rely on a higher limit should read the range in windows with
+///      getDepthInRange.
 contract LimitOrdersDataFetcher is UsesCore, BaseLocker {
     using LimitOrdersLib for *;
 
@@ -42,7 +47,8 @@ contract LimitOrdersDataFetcher is UsesCore, BaseLocker {
     }
 
     /// @notice Returns the best live level of each side of a book
-    /// @dev Takers pass these as the start level of a take
+    /// @dev Takers pass these as the start level of a take. Scans the asks up from the lowest level and the bids
+    ///      down from the highest: see the contract notes on gas
     /// @param token0 The token of the pair with the lower address
     /// @param token1 The token of the pair with the higher address
     /// @return hasAsk Whether any ask is live

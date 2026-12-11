@@ -19,6 +19,7 @@ import {LimitOrderState} from "../src/types/limitOrderState.sol";
 import {Bitmap} from "../src/types/bitmap.sol";
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {LimitOrdersModel} from "./LimitOrdersModel.sol";
+import {LimitOrdersLogIndex} from "./LimitOrdersLogIndex.sol";
 
 /// @notice A locker that makes and takes on the book with its own tokens
 contract LimitOrdersActor is BaseLocker {
@@ -36,10 +37,16 @@ contract LimitOrdersActor is BaseLocker {
         LIMIT_ORDERS = limitOrders;
     }
 
+    /// @dev What a lock does with its payload
+    uint256 private constant SET_BATCH = 0;
+    uint256 private constant TAKE = 1;
+    uint256 private constant RAW = 2;
+    uint256 private constant RAW_SETTLED = 3;
+
     receive() external payable {}
 
     function take(address token0, address token1, TakeParameters params) external returns (PoolBalanceUpdate update) {
-        update = abi.decode(lock(abi.encode(token0, token1, false, abi.encodePacked(params))), (PoolBalanceUpdate));
+        update = abi.decode(lock(abi.encode(token0, token1, TAKE, abi.encodePacked(params))), (PoolBalanceUpdate));
     }
 
     function set(address token0, address token1, bytes32 salt, SetParameters params)
@@ -53,23 +60,38 @@ contract LimitOrdersActor is BaseLocker {
         public
         returns (PoolBalanceUpdate update)
     {
-        update = abi.decode(lock(abi.encode(token0, token1, false, operations)), (PoolBalanceUpdate));
+        update = abi.decode(lock(abi.encode(token0, token1, SET_BATCH, operations)), (PoolBalanceUpdate));
     }
 
     /// @notice Forwards an arbitrary payload after the two tokens and settles nothing
     function forwardRaw(bytes memory payload) external returns (bytes memory result) {
-        result = lock(abi.encode(address(0), address(0), true, payload));
+        result = lock(abi.encode(address(0), address(0), RAW, payload));
+    }
+
+    /// @notice Forwards an arbitrary payload and settles the update it returns
+    function forwardRawAndSettle(address token0, address token1, bytes memory payload)
+        external
+        returns (bytes memory result)
+    {
+        result = lock(abi.encode(token0, token1, RAW_SETTLED, payload));
     }
 
     function handleLockData(uint256, bytes memory data) internal override returns (bytes memory result) {
-        (address token0, address token1, bool raw, bytes memory payload) =
-            abi.decode(data, (address, address, bool, bytes));
+        (address token0, address token1, uint256 kind, bytes memory payload) =
+            abi.decode(data, (address, address, uint256, bytes));
 
-        if (raw) return ACCOUNTANT.forward(address(LIMIT_ORDERS), payload);
+        if (kind == RAW) return ACCOUNTANT.forward(address(LIMIT_ORDERS), payload);
+        if (kind == RAW_SETTLED) {
+            result = ACCOUNTANT.forward(address(LIMIT_ORDERS), payload);
+            PoolBalanceUpdate settled = abi.decode(result, (PoolBalanceUpdate));
+            _settle(token0, settled.delta0());
+            _settle(token1, settled.delta1());
+            return result;
+        }
 
         PoolBalanceUpdate update;
         uint256 gasBefore = gasleft();
-        if (payload.length == 32) {
+        if (kind == TAKE) {
             update = CORE.take(LIMIT_ORDERS, token0, token1, TakeParameters.wrap(bytes32(payload)));
         } else {
             update = CORE.setBatch(LIMIT_ORDERS, token0, token1, payload);
@@ -103,6 +125,8 @@ contract LimitOrdersHandler is Test {
     ICore public immutable core;
     ILimitOrders public immutable limitOrders;
     LimitOrdersModel public immutable model;
+    /// @dev The book as rebuilt from the logs alone
+    LimitOrdersLogIndex public immutable logIndex;
     address public immutable token0;
     address public immutable token1;
 
@@ -130,6 +154,7 @@ contract LimitOrdersHandler is Test {
         token0 = _token0;
         token1 = _token1;
         model = new LimitOrdersModel();
+        logIndex = new LimitOrdersLogIndex();
         for (uint256 i = 0; i < _actors.length; i++) {
             actors.push(_actors[i]);
         }
@@ -201,9 +226,9 @@ contract LimitOrdersHandler is Test {
     }
 
     /// @notice One take over the levels -1 through 1 with an explicit amount
-    function dustTake(LimitOrdersActor actor, int128 amount, bool isToken1) external {
+    function dustTake(LimitOrdersActor actor, int128 amount, bool isToken1, bool consumeAll) external {
         bool increasing = (amount < 0) != isToken1;
-        _take(actor, amount, isToken1, increasing ? int24(-1) : int24(1), increasing ? int24(1) : int24(-1));
+        _take(actor, amount, isToken1, increasing ? int24(-1) : int24(1), increasing ? int24(1) : int24(-1), consumeAll);
     }
 
     /// @notice Reduces an existing order by a random amount at the level it rests at
@@ -221,13 +246,16 @@ contract LimitOrdersHandler is Test {
     }
 
     function _setBatch(LimitOrdersActor actor, bytes32[] memory salts, SetParameters[] memory params) private {
-        uint256[] memory unfilledBefore = _unfilled();
+        (uint256[] memory unfilledBefore, uint256[] memory proceedsBefore) = _orderInfos();
         uint256 keysBefore = model.orderKeyCount();
 
         bytes memory operations;
+        // the operations as the contract logs them: each followed by what it did
+        bytes memory logged;
         int256 delta0;
         int256 delta1;
-        // each operation on an existing order can forfeit dust that raises another order's unfilled size by 1
+        // each operation on an existing order can take dust out of its cohort, which lowers another order's
+        // unfilled size by at most 1
         uint256 exits;
 
         uint256 snapshot = vm.snapshotState();
@@ -238,7 +266,9 @@ contract LimitOrdersHandler is Test {
             (,, uint256 sizeBefore) = model.orders(model.toKey(address(actor), salts[i], isToken1));
             if (sizeBefore != 0) exits++;
 
-            (int256 sellDelta, uint256 proceeds) = model.set(address(actor), salts[i], isToken1, level, size);
+            (int256 sellDelta, uint256 proceeds, bytes32 result) =
+                model.set(address(actor), salts[i], isToken1, level, size);
+            logged = bytes.concat(logged, salts[i], SetParameters.unwrap(params[i]), result);
             if (isToken1) {
                 delta1 += sellDelta;
                 delta0 -= int256(proceeds);
@@ -264,17 +294,22 @@ contract LimitOrdersHandler is Test {
 
         assertEq(update.delta0(), delta0, "set delta0");
         assertEq(update.delta1(), delta1, "set delta1");
-        _assertLastLog(abi.encodePacked(address(actor), token0, token1, operations));
+        _assertLastLog(abi.encodePacked(address(actor), token0, token1, logged, update));
 
-        // irreversibility: no other order gains more unfilled size than the dust of the exits
-        uint256[] memory unfilledAfter = _unfilled();
+        // irreversibility: no other order gains unfilled size or loses filled size, and none loses more unfilled
+        // size than the dust of the exits
+        (uint256[] memory unfilledAfter, uint256[] memory proceedsAfter) = _orderInfos();
         for (uint256 i = 0; i < keysBefore; i++) {
             (address owner, bytes32 salt, bool isToken1) = model.orderKeys(i);
             bool acted;
             for (uint256 j = 0; j < salts.length; j++) {
                 if (owner == address(actor) && salt == salts[j] && isToken1 == params[j].isToken1()) acted = true;
             }
-            if (!acted) assertLe(unfilledAfter[i], unfilledBefore[i] + exits, "another maker's set raised unfilled");
+            if (!acted) {
+                assertLe(unfilledAfter[i], unfilledBefore[i], "another maker's set raised unfilled");
+                assertGe(unfilledAfter[i] + exits, unfilledBefore[i], "another maker's set took more than dust");
+                assertGe(proceedsAfter[i], proceedsBefore[i], "another maker's set lowered proceeds");
+            }
         }
 
         checkAll();
@@ -310,18 +345,26 @@ contract LimitOrdersHandler is Test {
             limitLevel += increasing ? int24(-1) : int24(1);
         }
 
-        _take(actor, amount, isToken1, startLevel, limitLevel);
+        // the low bits of the amount seed choose its range, the next one whether the whole input is consumed
+        _take(actor, amount, isToken1, startLevel, limitLevel, amountSeed & 4 == 4);
     }
 
-    function _take(LimitOrdersActor actor, int128 amount, bool isToken1, int24 startLevel, int24 limitLevel) private {
+    function _take(
+        LimitOrdersActor actor,
+        int128 amount,
+        bool isToken1,
+        int24 startLevel,
+        int24 limitLevel,
+        bool consumeAll
+    ) private {
         bool isExactOut = amount < 0;
         uint256 magnitude = isExactOut ? uint256(-int256(amount)) : uint256(int256(amount));
-        TakeParameters params = createTakeParameters(amount, isToken1, startLevel, limitLevel);
+        TakeParameters params = createTakeParameters(amount, isToken1, startLevel, limitLevel, consumeAll);
 
-        uint256[] memory unfilledBefore = _unfilled();
+        (uint256[] memory unfilledBefore, uint256[] memory proceedsBefore) = _orderInfos();
 
         uint256 snapshot = vm.snapshotState();
-        (int256 delta0, int256 delta1) = model.take(amount, isToken1, startLevel, limitLevel);
+        (int256 delta0, int256 delta1) = model.take(amount, isToken1, startLevel, limitLevel, consumeAll);
         model.settle(delta0, delta1);
 
         if (model.overflowed()) {
@@ -346,17 +389,18 @@ contract LimitOrdersHandler is Test {
             _assertNoLog();
         }
 
-        // a take is never larger than asked, and consumes an exact input in full unless the window ran out
+        // a take is never larger than asked
         if (isExactOut) {
             assertLe(-(isToken1 ? delta1 : delta0), int256(magnitude), "exact output exceeded");
         } else {
             assertLe(isToken1 ? delta1 : delta0, int256(magnitude), "exact input exceeded");
         }
 
-        // irreversibility: a take never raises the unfilled size of any order
-        uint256[] memory unfilledAfter = _unfilled();
+        // irreversibility: a take never raises the unfilled size of any order or lowers what it is owed
+        (uint256[] memory unfilledAfter, uint256[] memory proceedsAfter) = _orderInfos();
         for (uint256 i = 0; i < unfilledBefore.length; i++) {
             assertLe(unfilledAfter[i], unfilledBefore[i], "a take raised unfilled");
+            assertGe(proceedsAfter[i], proceedsBefore[i], "a take lowered proceeds");
         }
 
         checkAll();
@@ -376,14 +420,17 @@ contract LimitOrdersHandler is Test {
                 continue;
             }
 
-            (int256 sellDelta, uint256 paid) = model.set(owner, salt, isToken1, level, 0);
+            (int256 sellDelta, uint256 paid,) = model.set(owner, salt, isToken1, level, 0);
             assertEq(uint256(-sellDelta), unfilled, "model refund");
             assertEq(paid, proceeds, "model proceeds");
             (int256 delta0, int256 delta1) = isToken1 ? (-int256(paid), sellDelta) : (sellDelta, -int256(paid));
             model.settle(delta0, delta1);
 
+            vm.recordLogs();
             PoolBalanceUpdate update =
                 LimitOrdersActor(payable(owner)).set(token0, token1, salt, createSetParameters(isToken1, level, 0));
+            (, bytes memory data) = _bookLog();
+            logIndex.applyLog(token0, token1, data);
             assertEq(update.delta0(), delta0, "exit delta0");
             assertEq(update.delta1(), delta1, "exit delta1");
         }
@@ -391,13 +438,14 @@ contract LimitOrdersHandler is Test {
         checkAll();
     }
 
-    /// @dev The unfilled size of every order the model has seen, read from the contract
-    function _unfilled() private view returns (uint256[] memory unfilled) {
+    /// @dev The unfilled size and the proceeds of every order the model has seen, read from the contract
+    function _orderInfos() private view returns (uint256[] memory unfilled, uint256[] memory proceeds) {
         uint256 n = model.orderKeyCount();
         unfilled = new uint256[](n);
+        proceeds = new uint256[](n);
         for (uint256 i = 0; i < n; i++) {
             (address owner, bytes32 salt, bool isToken1) = model.orderKeys(i);
-            (, unfilled[i],) = limitOrders.orderInfo(owner, salt, token0, token1, isToken1);
+            (, unfilled[i], proceeds[i]) = limitOrders.orderInfo(owner, salt, token0, token1, isToken1);
         }
     }
 
@@ -406,6 +454,7 @@ contract LimitOrdersHandler is Test {
         (bool found, bytes memory data) = _bookLog();
         assertTrue(found, "no log");
         assertEq(data, expected, "log data");
+        logIndex.applyLog(token0, token1, data);
     }
 
     function _assertNoLog() private {
@@ -430,6 +479,9 @@ contract LimitOrdersHandler is Test {
         (uint128 saved0, uint128 saved1) = core.savedBalances(address(limitOrders), token0, token1, bytes32(0));
         assertEq(saved0, model.balance0(), "saved balance of token0");
         assertEq(saved1, model.balance1(), "saved balance of token1");
+        // and the sum of every logged update
+        assertEq(logIndex.balance0(), int256(uint256(saved0)), "token0 balance rebuilt from the logs");
+        assertEq(logIndex.balance1(), int256(uint256(saved1)), "token1 balance rebuilt from the logs");
         model.check();
 
         uint256 levelCount = model.knownLevelCount();
@@ -445,6 +497,8 @@ contract LimitOrdersHandler is Test {
                 assertEq(head.remaining(), remaining, "remaining");
                 assertEq(queuedActual, queued, "queued");
                 assertEq(head.hasQueued(), queued != 0, "hasQueued");
+                // the logs alone give the size takers can fill at the level
+                assertEq(logIndex.depth(isToken1, level), remaining + queued, "depth rebuilt from the logs");
 
                 // the bitmap bit is set iff the level has remaining size
                 uint256 index = LimitOrdersStorageLayout.levelIndex(level);

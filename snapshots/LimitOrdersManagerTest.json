@@ -1,7 +1,7 @@
 {
-  "cancel": "73369",
+  "cancel": "74220",
   "collect (partly filled order)": "36369",
-  "mintAndSet (first order of a book)": "211336",
-  "mintAndSet (second order at a level)": "120685",
-  "set (move to a new level, same size)": "76421"
+  "mintAndSet (first order of a book)": "212092",
+  "mintAndSet (second order at a level)": "121435",
+  "set (move to a new level, same size)": "77338"
 }

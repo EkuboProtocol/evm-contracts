@@ -97,6 +97,10 @@ library LimitOrdersLib {
         internal
         returns (PoolBalanceUpdate update)
     {
+        // The book tells its payloads apart by length, and 32 bytes of operations have the length of a take. It
+        // rejects every other malformed length itself.
+        if (operations.length == 0 || operations.length & 63 != 0) revert ILimitOrders.InvalidPayloadLength();
+
         assembly ("memory-safe") {
             let o := mload(0x40)
             let length := mload(operations)

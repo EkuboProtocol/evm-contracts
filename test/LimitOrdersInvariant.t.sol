@@ -95,7 +95,10 @@ contract LimitOrdersDifferentialTest is BaseLimitOrdersHandlerTest {
                 handler.dustSet(actor, bytes32((seed >> 40) % 2), isToken1, level, (seed >> 48) % 6);
             } else {
                 handler.dustTake(
-                    actor, (seed >> 40) & 1 == 1 ? int128(int256(amount)) : -int128(int256(amount)), isToken1
+                    actor,
+                    (seed >> 40) & 1 == 1 ? int128(int256(amount)) : -int128(int256(amount)),
+                    isToken1,
+                    (seed >> 41) & 1 == 1
                 );
             }
         }
@@ -143,10 +146,10 @@ contract LimitOrdersDifferentialTest is BaseLimitOrdersHandlerTest {
                     actor.set(t0, t1, salt, createSetParameters(isToken1, level, uint112(resting)));
                 sliced0 += slice.delta0();
                 sliced1 += slice.delta1();
-                // the remainder never rests less than asked, and at most 1 more
+                // the remainder never rests more than asked, and at most 1 less
                 (, uint112 actual,) = LimitOrdersLib.orderInfo(limitOrders, owner, salt, t0, t1, isToken1);
-                assertGe(actual, resting, "rests less than requested");
-                assertLe(actual, resting + 1, "rests more than 1 above the request");
+                assertLe(actual, resting, "rests more than requested");
+                assertGe(actual + 1, resting, "rests more than 1 below the request");
                 resting = actual;
             }
             vm.revertToState(snapshot);

@@ -3,14 +3,16 @@ pragma solidity =0.8.33;
 
 import {FixedPointMathLib} from "solady/utils/FixedPointMathLib.sol";
 import {levelToPriceX128} from "../src/math/levels.sol";
+import {SetResult, createSetResult} from "../src/types/setResult.sol";
 
 /// @notice A naive reference model of one book of the LimitOrders contract
 /// @dev Keeps one record per order and plain, unpacked level records. There is no bitmap: a take walks every level
 ///      that was ever used. The arithmetic uses Solady's full precision helpers rather than the contract's.
 ///      This is the Python model of the design spec extended to many levels, two sides, the `set` operation and
-///      takes over a window, with the rules the contract adds to it: a maker joins the head cohort only if no
-///      cohort is queued, no cohort is queued behind the last cohort number, and a head with the last cohort
-///      number keeps it when cancellations empty it.
+///      takes over a window, with the rules the contract adds to it: an exiting slice lowers the remaining size of its cohort by its unfilled share rounded up
+///      (which exhausts the cohort if that leaves nothing), no cohort with members has the last cohort number, and
+///      an exact input take ends once it cannot pay for one more unit at the level it just filled or at the next
+///      live level.
 contract LimitOrdersModel {
     uint256 constant Q128 = 1 << 128;
     uint256 constant MAX_COHORT = 0x7fffffff;
@@ -124,11 +126,11 @@ contract LimitOrdersModel {
 
         if (o.cohort == l.cohort) {
             l.total -= slice;
-            l.remaining -= refund;
-            if (l.total == 0) {
-                // whatever dust remained has no owner
-                l.remaining = 0;
-                if (l.queued != 0 || l.cohort != MAX_COHORT) l.cohort += 1;
+            // the unfilled share of the slice rounded up: the dust has no owner
+            l.remaining -= slice - filled;
+            if (l.remaining == 0) {
+                // whoever is left in the cohort is fully filled
+                l.cohort += 1;
                 l.total = l.queued;
                 l.remaining = l.queued;
                 l.queued = 0;
@@ -144,13 +146,17 @@ contract LimitOrdersModel {
     /// @notice Applies one maker operation
     /// @return sellDelta The change in the escrowed sell token
     /// @return proceeds The buy token paid to the owner
+    /// @return result The SetResult the contract logs for the operation
     function set(address owner, bytes32 salt, bool isToken1, int24 level, uint256 size)
         public
-        returns (int256 sellDelta, uint256 proceeds)
+        returns (int256 sellDelta, uint256 proceeds, bytes32 result)
     {
         Order storage o = orders[_trackOrder(owner, salt, isToken1)];
 
         bool done;
+        int24 previousLevel = o.level;
+        uint256 removed;
+        uint256 filledSize;
         if (o.size != 0) {
             Level storage l = levels[isToken1][o.level];
             (uint256 unfilled,) = _split(o, l, o.size);
@@ -167,24 +173,31 @@ contract LimitOrdersModel {
             }
 
             if (slice != 0) {
+                // what takers can fill at the level, before and after
+                removed = l.remaining + l.queued;
                 (uint256 refund, uint256 filled) = _exit(o, l, slice);
+                removed -= l.remaining + l.queued;
+                filledSize = filled;
                 sellDelta = -int256(refund);
                 proceeds = FixedPointMathLib.fullMulDiv(filled, sidePriceX128(isToken1, o.level), Q128);
             }
         }
 
+        result =
+            SetResult.unwrap(createSetResult(!done && size != 0, previousLevel, uint112(removed), uint112(filledSize)));
+
         if (!done && size != 0) {
             _trackLevel(level);
             Level storage l = levels[isToken1][level];
-            if (l.remaining == l.total && l.queued == 0) {
+            if (l.remaining == l.total) {
                 l.total += size;
                 l.remaining += size;
                 o.cohort = l.cohort;
-                if (l.total > type(uint112).max) overflowed = true;
+                if (l.total > type(uint112).max || l.cohort == MAX_COHORT) overflowed = true;
             } else {
                 l.queued += size;
                 o.cohort = l.cohort + 1;
-                if (l.queued > type(uint112).max || l.cohort == MAX_COHORT) overflowed = true;
+                if (l.queued > type(uint112).max || l.cohort >= MAX_COHORT - 1) overflowed = true;
             }
             o.level = level;
             o.size = size;
@@ -208,7 +221,7 @@ contract LimitOrdersModel {
     }
 
     /// @notice Applies a take over the window and returns the taker's balance update
-    function take(int128 amount, bool isToken1, int24 startLevel, int24 limitLevel)
+    function take(int128 amount, bool isToken1, int24 startLevel, int24 limitLevel, bool consumeAll)
         public
         returns (int256 delta0, int256 delta1)
     {
@@ -235,6 +248,14 @@ contract LimitOrdersModel {
             uint256 cap =
                 isExactOut ? specifiedRemaining : FixedPointMathLib.fullMulDiv(specifiedRemaining, Q128, priceX128);
 
+            if (cap == 0) {
+                // an exact input that cannot pay for one unit at the next live level ends there, and the book keeps
+                // the rest only if asked to
+                if (!consumeAll) specified -= specifiedRemaining;
+                specifiedRemaining = 0;
+                break;
+            }
+
             uint256 filled;
             while (filled < cap && l.remaining != 0) {
                 uint256 x = FixedPointMathLib.min(cap - filled, l.remaining);
@@ -247,8 +268,6 @@ contract LimitOrdersModel {
                     l.queued = 0;
                 }
             }
-            if (l.cohort > MAX_COHORT) overflowed = true;
-
             uint256 cost = FixedPointMathLib.fullMulDivUp(filled, priceX128, Q128);
 
             if (isExactOut) {
@@ -257,8 +276,12 @@ contract LimitOrdersModel {
             } else {
                 specifiedRemaining -= cost;
                 calculated += filled;
-                // an exact input that cannot pay for one more unit at this price is consumed in full
-                if (FixedPointMathLib.fullMulDiv(specifiedRemaining, Q128, priceX128) == 0) specifiedRemaining = 0;
+                // what is left cannot buy one more unit at the level just filled: the take ends, and the book
+                // keeps the rest only if asked to
+                if (FixedPointMathLib.fullMulDiv(specifiedRemaining, Q128, priceX128) == 0) {
+                    if (!consumeAll) specified -= specifiedRemaining;
+                    specifiedRemaining = 0;
+                }
             }
         }
 
@@ -310,6 +333,11 @@ contract LimitOrdersModel {
                 require(queuedSum == l.queued, "model: queued total");
                 require(l.remaining <= l.total, "model: remaining above total");
                 require(l.total == 0 || l.remaining != 0, "model: exhausted head not promoted");
+                require(l.cohort <= MAX_COHORT, "model: cohort number overflow");
+                require(l.total == 0 || l.cohort != MAX_COHORT, "model: last cohort has members");
+                require(l.queued == 0 || l.cohort < MAX_COHORT - 1, "model: queued behind the last cohorts");
+                // a head with a cohort queued behind it was touched by takers and never looks untouched again
+                require(l.queued == 0 || l.remaining < l.total, "model: queued behind an untouched head");
             }
         }
     }

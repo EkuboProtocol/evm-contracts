@@ -12,6 +12,7 @@ import {Bitmap} from "./types/bitmap.sol";
 import {PoolBalanceUpdate, createPoolBalanceUpdate} from "./types/poolBalanceUpdate.sol";
 import {TakeParameters} from "./types/takeParameters.sol";
 import {SetParameters} from "./types/setParameters.sol";
+import {SetResult, createSetResult} from "./types/setResult.sol";
 import {LevelHead, createLevelHead, MAX_COHORT} from "./types/levelHead.sol";
 import {LimitOrderState, createLimitOrderState} from "./types/limitOrderState.sol";
 import {
@@ -31,12 +32,16 @@ import {
 ///
 ///      Each level of each side holds at most two cohorts of makers. Takers fill the head cohort, sharing each fill
 ///      among its members in proportion to their size. A maker can join the head cohort only while no part of it has
-///      been filled and no cohort is queued behind it; later makers pool in the queued cohort, which becomes the
-///      head when the head is exhausted or fully cancelled. A taker therefore writes one word per level however many
-///      orders rest there.
+///      been filled; later makers pool in the queued cohort, which becomes the head when the head is exhausted or
+///      fully cancelled. A taker therefore writes one word per level however many orders rest there.
 ///
-///      Fills are final. Nothing raises the remaining size of a cohort after a taker lowered it, and all rounding is
-///      against whoever acts: a taker pays rounded up, a maker is refunded and paid rounded down.
+///      Fills are final. Nothing raises the remaining size of a cohort after a taker lowered it, no action of
+///      another account raises the unfilled size of an order or lowers its filled size, and all rounding is against
+///      whoever acts: a taker pays rounded up, a maker is refunded and paid rounded down.
+///
+///      A level has 2**31 - 1 cohort numbers and uses one each time its head cohort is exhausted or emptied. Once
+///      they are used up the level takes no more orders. Nothing else about the book changes, and using them up on
+///      purpose takes 2**31 operations at that level.
 contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
     /// @dev The largest size of a cohort, and therefore of an order
     uint256 private constant MAX_SIZE = type(uint112).max;
@@ -77,7 +82,8 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                     let o := mload(0x40)
                     mstore(o, shl(96, token0))
                     mstore(add(o, 20), shl(96, token1))
-                    mstore(add(o, 40), params)
+                    // only the defined fields of the parameters are logged
+                    mstore(add(o, 40), and(params, 0xffffffffffffffffffffffffffffffff00000000000000000003ffffffffffff))
                     mstore(add(o, 72), update)
                     log0(o, 104)
                 }
@@ -86,19 +92,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
             // 4 byte selector, the original locker, the two tokens, then at least one 64 byte operation
             if (msg.data.length < 164 || (msg.data.length - 100) & 63 != 0) revert InvalidPayloadLength();
 
-            address owner = original.addr();
-
-            update = _setBatch(owner, bookId);
-
-            assembly ("memory-safe") {
-                let o := mload(0x40)
-                let operationsLength := sub(calldatasize(), 100)
-                mstore(o, shl(96, owner))
-                mstore(add(o, 20), shl(96, token0))
-                mstore(add(o, 40), shl(96, token1))
-                calldatacopy(add(o, 60), 100, operationsLength)
-                log0(o, add(60, operationsLength))
-            }
+            update = _setBatch(original.addr(), bookId);
         }
 
         // a batch that nets to zero, e.g. moving a quote of the same size, makes no call
@@ -132,7 +126,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
     /// @return update The amounts the taker owes (positive) and is owed (negative)
     function _take(bytes32 bookId, TakeParameters params) private returns (PoolBalanceUpdate update) {
         unchecked {
-            (int128 amount, bool isToken1, int24 startLevel, int24 limitLevel) = params.parse();
+            (int128 amount, bool isToken1, int24 startLevel, int24 limitLevel,) = params.parse();
 
             requireValidLevel(startLevel);
             requireValidLevel(limitLevel);
@@ -189,9 +183,11 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                     }
 
                     // Prices only get worse past this level, so an exact input that cannot pay for one more unit
-                    // here is filled. The book keeps what is left of it, which is worth less than one unit of the
-                    // output token, so that the take consumes its whole input as a swap does.
+                    // here ends the take. A fill that leaves the level live always ends this way. What is left of
+                    // the input is not spent, unless the taker asked for the whole input to be consumed: then the
+                    // book keeps it.
                     if (!isExactOut && specifiedRemaining < (priceX128 >> 128) + (priceX128 << 128 == 0 ? 0 : 1)) {
+                        if (!params.consumeAll()) specified -= specifiedRemaining;
                         specifiedRemaining = 0;
                     }
 
@@ -260,7 +256,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                     }
                 }
 
-                if (cohort > MAX_COHORT) revert CohortOverflow();
+                // no cohort has the last number while it has members, so neither increment passed it
 
                 exhausted = remaining == 0;
             }
@@ -271,7 +267,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
         }
     }
 
-    /// @notice Applies the maker operations of a set batch in order and nets their amounts
+    /// @notice Applies the maker operations of a set batch in order, nets their amounts and logs the batch
     /// @param owner The owner of the orders
     /// @param bookId The id of the book
     /// @return update The amounts the owner owes (positive) and is owed (negative)
@@ -281,6 +277,20 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
             int256 delta0;
             int256 delta1;
 
+            // The log: the owner and the two tokens, then each operation with what it did, then the update. The
+            // memory is reserved because the operations use memory past the free memory pointer as scratch space.
+            uint256 logStart;
+            uint256 logEnd;
+            assembly ("memory-safe") {
+                logStart := mload(0x40)
+                // 60 bytes, 96 for each 64 byte operation in the calldata, and 32
+                mstore(0x40, add(logStart, add(92, mul(96, shr(6, sub(calldatasize(), 100))))))
+                mstore(logStart, shl(96, owner))
+                calldatacopy(add(logStart, 20), 48, 20)
+                calldatacopy(add(logStart, 40), 80, 20)
+                logEnd := add(logStart, 60)
+            }
+
             for (uint256 offset = 100; offset < msg.data.length; offset += 64) {
                 bytes32 salt;
                 SetParameters params;
@@ -289,7 +299,15 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                     params := calldataload(add(offset, 32))
                 }
 
-                (int256 sellDelta, uint256 proceeds) = _set(owner, salt, bookId, params);
+                (int256 sellDelta, uint256 proceeds, SetResult result) = _set(owner, salt, bookId, params);
+
+                assembly ("memory-safe") {
+                    mstore(logEnd, salt)
+                    // only the defined fields of the parameters are logged
+                    mstore(add(logEnd, 32), and(params, 0x1ffffffffffffffffffffffffffffffffff))
+                    mstore(add(logEnd, 64), result)
+                    logEnd := add(logEnd, 96)
+                }
 
                 if (params.isToken1()) {
                     delta1 += sellDelta;
@@ -303,6 +321,11 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
             if (delta0 != int128(delta0) || delta1 != int128(delta1)) revert AmountOverflow();
 
             update = createPoolBalanceUpdate(int128(delta0), int128(delta1));
+
+            assembly ("memory-safe") {
+                mstore(logEnd, update)
+                log0(logStart, sub(add(logEnd, 32), logStart))
+            }
         }
     }
 
@@ -313,9 +336,10 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
     /// @param params The side, level and size to rest
     /// @return sellDelta The change in the amount of the sell token escrowed for the owner
     /// @return proceeds The amount of the buy token paid to the owner
+    /// @return result What the operation did to the book, for the log
     function _set(address owner, bytes32 salt, bytes32 bookId, SetParameters params)
         private
-        returns (int256 sellDelta, uint256 proceeds)
+        returns (int256 sellDelta, uint256 proceeds, SetResult result)
     {
         unchecked {
             (bool isToken1, int24 level, uint256 size) = params.parse();
@@ -327,6 +351,8 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                 StorageSlot headSlot = LimitOrdersStorageLayout.levelHeadSlot(bookId, isToken1, orderLevel);
                 (uint256 cohort, bool hasQueued, uint256 total, uint256 remaining) =
                     LevelHead.wrap(headSlot.load()).parse();
+
+                result = createSetResult(false, orderLevel, 0, 0);
 
                 // an order can only be reduced in place, and only at the level it rests at
                 bool inPlace = size != 0 && level == orderLevel;
@@ -347,35 +373,39 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
 
                     if (exiting != 0) {
                         // The unfilled share of the slice is refunded rounded down and counted as filled rounded
-                        // down too, so a maker cannot cancel in slices to take back what was filled.
+                        // down too, so a maker cannot cancel in slices to take back what was filled. The cohort
+                        // gives up that share rounded up, so the filled size of what stays in it never shrinks and
+                        // a cohort that takers touched never looks untouched again.
                         uint256 refund = exiting * remaining;
                         uint256 filled = exiting - refund / total - (refund % total == 0 ? 0 : 1);
                         refund = refund / total;
 
                         total -= exiting;
-                        remaining -= refund;
+                        remaining -= exiting - filled;
                         sellDelta = -int256(refund);
 
                         if (filled != 0) {
                             proceeds = mulPriceX128Down(filled, levelToPriceX128(isToken1 ? -orderLevel : orderLevel));
                         }
+                        result = createSetResult(false, orderLevel, uint112(exiting - filled), uint112(filled));
 
-                        if (total == 0) {
-                            // The last member was refunded all that remained, so remaining is zero here. The next
-                            // cohort gets a new number, which also keeps the head word nonzero once a level has
-                            // been used, so that placing at it again is not a zero to nonzero write.
+                        if (remaining == 0) {
+                            // Either the cohort is empty, or the unfilled share of every order left in it rounds
+                            // down to nothing, which only happens when the whole order was exiting. The cohort is
+                            // then fully filled, as if a taker had exhausted it. The next cohort gets a new number,
+                            // which also keeps the head word nonzero once a level has been used, so that placing at
+                            // it again is not a zero to nonzero write. The increment cannot pass the last number,
+                            // which no cohort has while it has members.
+                            cohort++;
+
                             if (hasQueued) {
-                                // a cohort is only queued behind a head below the last number
-                                cohort++;
                                 StorageSlot queuedSlot = headSlot.next();
                                 total = uint256(queuedSlot.load());
                                 remaining = total;
                                 queuedSlot.store(bytes32(0));
                                 hasQueued = false;
                             } else {
-                                // The last number is kept instead: no order refers to it any more, and reverting
-                                // would trap the last maker of the level.
-                                if (cohort != MAX_COHORT) cohort++;
+                                total = 0;
                                 _flipLevel(bookId, isToken1, orderLevel);
                             }
                         }
@@ -390,6 +420,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                     // takers exhausted the order's cohort, so it is fully filled
                     inPlace = false;
                     proceeds = mulPriceX128Down(orderSize, levelToPriceX128(isToken1 ? -orderLevel : orderLevel));
+                    result = createSetResult(false, orderLevel, 0, uint112(orderSize));
                 } else {
                     // the order is queued behind the head cohort and nothing of it is filled
                     if (inPlace && size <= orderSize) exiting = orderSize - size;
@@ -400,6 +431,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                         uint256 queued = uint256(queuedSlot.load()) - exiting;
                         queuedSlot.store(bytes32(queued));
                         sellDelta = -int256(exiting);
+                        result = createSetResult(false, orderLevel, uint112(exiting), 0);
 
                         if (queued == 0) {
                             headSlot.store(
@@ -419,7 +451,7 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                             )
                         );
                     }
-                    return (sellDelta, proceeds);
+                    return (sellDelta, proceeds, result);
                 }
             }
 
@@ -430,8 +462,11 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                 (uint256 cohort, bool hasQueued, uint256 total, uint256 remaining) =
                     LevelHead.wrap(headSlot.load()).parse();
 
-                if (remaining == total && !hasQueued) {
-                    // nothing of the head cohort is filled and nobody is queued behind it, so the order joins it
+                if (remaining == total) {
+                    // Nothing of the head cohort is filled, so the order joins it, unless the level has used up its
+                    // cohort numbers. Nobody is queued behind it either: a cohort is only queued behind a head that
+                    // takers touched, and such a head never looks untouched again.
+                    if (cohort == MAX_COHORT) revert CohortOverflow();
                     if (total == 0) _flipLevel(bookId, isToken1, level);
 
                     total += size;
@@ -441,8 +476,9 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
                         LevelHead.unwrap(createLevelHead(uint32(cohort), false, uint112(total), uint112(total)))
                     );
                 } else {
-                    // the queued cohort needs the next number, which every promotion relies on existing
-                    if (cohort == MAX_COHORT) revert CohortOverflow();
+                    // The queued cohort takes the next number, which must not be the last one: every promotion
+                    // relies on a cohort with members having a number after it.
+                    if (cohort >= MAX_COHORT - 1) revert CohortOverflow();
 
                     StorageSlot queuedSlot = headSlot.next();
                     uint256 queued = uint256(queuedSlot.load()) + size;
@@ -460,6 +496,8 @@ contract LimitOrders is ILimitOrders, ExposedStorage, UsesCore {
 
                 sellDelta += int256(size);
                 orderSlot.store(LimitOrderState.unwrap(createLimitOrderState(uint32(cohort), level, uint112(size))));
+                // bit 248 of a SetResult: the size was placed
+                result = SetResult.wrap(SetResult.unwrap(result) | bytes32(uint256(1) << 248));
             } else if (orderSize != 0) {
                 orderSlot.store(bytes32(0));
             }

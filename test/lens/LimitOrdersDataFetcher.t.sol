@@ -136,6 +136,38 @@ contract LimitOrdersDataFetcherTest is BaseLimitOrdersTest {
         assertEq(fetcher.getDepthInRange(t0, t1, true, -1, 2, 10).length, 0);
     }
 
+    function test_getDepthInRange_windowBeyondTheLevelRange() public {
+        ask(alice, bytes32(uint256(1)), MIN_LEVEL, 1e18);
+        ask(alice, bytes32(uint256(2)), MAX_LEVEL, 1e18);
+        bid(alice, bytes32(uint256(1)), MIN_LEVEL, 1e18);
+        bid(alice, bytes32(uint256(2)), MAX_LEVEL, 1e18);
+
+        // the part of a window outside the level range holds nothing
+        LevelDepth[] memory levels = fetcher.getDepthInRange(t0, t1, false, type(int24).min, type(int24).max, 5);
+        assertEq(levels.length, 2);
+        assertEq(levels[0].level, MIN_LEVEL);
+        assertEq(levels[1].level, MAX_LEVEL);
+
+        levels = fetcher.getDepthInRange(t0, t1, true, type(int24).max, type(int24).min, 5);
+        assertEq(levels.length, 2);
+        assertEq(levels[0].level, MAX_LEVEL);
+        assertEq(levels[1].level, MIN_LEVEL);
+
+        levels = fetcher.getDepthInRange(t0, t1, true, 0, type(int24).min, 5);
+        assertEq(levels.length, 1);
+        assertEq(levels[0].level, MIN_LEVEL);
+
+        levels = fetcher.getDepthInRange(t0, t1, false, 0, type(int24).max, 5);
+        assertEq(levels.length, 1);
+        assertEq(levels[0].level, MAX_LEVEL);
+
+        // a window that starts past the range in its direction is empty
+        assertEq(fetcher.getDepthInRange(t0, t1, false, MAX_LEVEL + 1, type(int24).max, 5).length, 0);
+        assertEq(fetcher.getDepthInRange(t0, t1, true, MIN_LEVEL - 1, type(int24).min, 5).length, 0);
+        assertEq(fetcher.getDepthInRange(t0, t1, false, type(int24).min, MIN_LEVEL - 1, 5).length, 0);
+        assertEq(fetcher.getDepthInRange(t0, t1, true, type(int24).max, MAX_LEVEL + 1, 5).length, 0);
+    }
+
     function test_getDepthInRange_matchesEveryLiveLevel(uint256 seed) public {
         // random levels across many bitmap words
         int24[] memory placed = new int24[](12);
@@ -176,7 +208,7 @@ contract LimitOrdersDataFetcherTest is BaseLimitOrdersTest {
         assertEq(proceeds, 4e18);
     }
 
-    function test_quote_matchesTheTakeAndChangesNothing(int128 amount, bool isToken1) public {
+    function test_quote_matchesTheTakeAndChangesNothing(int128 amount, bool isToken1, bool consumeAll) public {
         vm.assume(amount != 0 && amount != type(int128).min);
         amount = int128(bound(amount, -100e18, 100e18));
         vm.assume(amount != 0);
@@ -188,7 +220,7 @@ contract LimitOrdersDataFetcherTest is BaseLimitOrdersTest {
 
         bool increasing = (amount < 0) != isToken1;
         TakeParameters params = createTakeParameters(
-            amount, isToken1, increasing ? int24(0) : int24(0), increasing ? int24(10) : int24(-10)
+            amount, isToken1, increasing ? int24(0) : int24(0), increasing ? int24(10) : int24(-10), consumeAll
         );
 
         (uint128 saved0Before, uint128 saved1Before) = savedBalances();
@@ -209,6 +241,6 @@ contract LimitOrdersDataFetcherTest is BaseLimitOrdersTest {
 
     function test_quote_bubblesTheRevertOfTheTake() public {
         vm.expectRevert(ILimitOrders.TokensNotSorted.selector);
-        fetcher.quote(t1, t0, createTakeParameters(1, false, 0, 0));
+        fetcher.quote(t1, t0, createTakeParameters(1, false, 0, 0, false));
     }
 }

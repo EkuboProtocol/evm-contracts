@@ -17,6 +17,7 @@ import {MIN_LEVEL, MAX_LEVEL, InvalidLevel, levelToPriceX128} from "../src/math/
 import {PoolBalanceUpdate, createPoolBalanceUpdate} from "../src/types/poolBalanceUpdate.sol";
 import {TakeParameters, createTakeParameters} from "../src/types/takeParameters.sol";
 import {SetParameters, createSetParameters} from "../src/types/setParameters.sol";
+import {createSetResult} from "../src/types/setResult.sol";
 import {LevelHead, createLevelHead, MAX_COHORT} from "../src/types/levelHead.sol";
 import {LimitOrderState} from "../src/types/limitOrderState.sol";
 import {Locker} from "../src/types/locker.sol";
@@ -97,7 +98,15 @@ abstract contract BaseLimitOrdersTest is FullTest {
         internal
         returns (PoolBalanceUpdate update)
     {
-        update = taker.take(t0, t1, createTakeParameters(amount, isToken1, startLevel, limitLevel));
+        update = taker.take(t0, t1, createTakeParameters(amount, isToken1, startLevel, limitLevel, false));
+    }
+
+    /// @dev An exact input take that consumes its whole input
+    function takeAll(int128 amount, bool isToken1, int24 startLevel, int24 limitLevel)
+        internal
+        returns (PoolBalanceUpdate update)
+    {
+        update = taker.take(t0, t1, createTakeParameters(amount, isToken1, startLevel, limitLevel, true));
     }
 
     function head(bool isToken1, int24 level) internal view returns (LevelHead h) {
@@ -185,29 +194,123 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         assertFalse(isLive(true, level));
     }
 
-    function test_exactInput_consumesWholeInput() public {
-        ask(alice, 0, 250, 100e18);
+    function test_exactInput_paysOnlyForWhatItFills() public {
+        // one unit of token0 costs just over 3 token1 at level 11000
+        ask(alice, 0, 11000, 100);
+        assertEq(costOf(false, 11000, 3), 10);
 
-        // 41 token1 buys floor(41 / price) token0 and the whole input is consumed
-        uint256 bought = FixedPointMathLib.fullMulDiv(41e18, Q128, price(false, 250));
-        assertUpdate(take(41e18, true, 250, 250), -int256(bought), 41e18);
-        assertLe(costOf(false, 250, bought), 41e18);
-        // the input not needed for the fill is less than the price of one more unit
-        assertLt(41e18 - costOf(false, 250, bought), 2);
+        // 11 token1 buy 3 token0 for 10, and the 1 that cannot buy another unit is not spent
+        assertUpdate(take(11, true, 11000, 11000), -3, 10);
+        (, uint128 saved1) = savedBalances();
+        assertEq(saved1, 10);
     }
 
-    function test_exactInput_dustIsKeptWhenOneUnitCostsMoreThanTheInput() public {
+    function test_exactInput_consumeAll_consumesWholeInput() public {
+        ask(alice, 0, 11000, 100);
+
+        // with consumeAll the book keeps what cannot buy one more unit, so the whole input is consumed
+        assertUpdate(takeAll(11, true, 11000, 11000), -3, 11);
+        (, uint128 saved1) = savedBalances();
+        assertEq(saved1, 11);
+
+        // also when the fill exhausts the last level of the window: the 97 left cost 292
+        ask(bob, 0, 11001, 3);
+        assertEq(costOf(false, 11000, 97), 292);
+        assertUpdate(takeAll(294, true, 11000, 11000), -97, 294);
+        assertFalse(isLive(false, 11000));
+    }
+
+    function test_exactInput_consumeAll_isPartialOnlyWhenTheWindowRunsOut() public {
+        ask(alice, 0, 250, 10e18);
+        ask(bob, 0, 260, 10e18);
+
+        // the window ends with enough left to buy more: only the fill is paid for
+        uint256 cost = costOf(false, 250, 10e18);
+        assertUpdate(takeAll(41e18, true, 250, 259), -10e18, int256(cost));
+    }
+
+    function test_exactInput_thatCannotPayForOneUnitSpendsNothing() public {
         // at level 880000 one unit of token0 costs about 1.6e38 token1
         ask(alice, 0, 880000, 10);
         uint256 unit = costOf(false, 880000, 1);
 
-        // an input below the price of one unit buys nothing and is consumed
-        assertUpdate(take(int128(int256(unit - 1)), true, 880000, 880000), 0, int256(unit - 1));
+        // an input below the price of one unit buys nothing and is not spent
+        assertUpdate(take(int128(int256(unit - 1)), true, 880000, 880000), 0, 0);
         assertEq(head(false, 880000).remaining(), 10);
+        (uint128 saved0, uint128 saved1) = savedBalances();
+        assertEq(saved0, 10);
+        assertEq(saved1, 0);
 
-        // an input just above it buys one unit and is consumed in full
-        assertUpdate(take(int128(int256(unit + 5)), true, 880000, 880000), -1, int256(unit + 5));
+        // an input just above it buys one unit and pays exactly its price
+        uint256 snapshot = vm.snapshotState();
+        assertUpdate(take(int128(int256(unit + 5)), true, 880000, 880000), -1, int256(unit));
         assertEq(head(false, 880000).remaining(), 9);
+        vm.revertToState(snapshot);
+
+        // with consumeAll the book keeps the rest in both cases
+        assertUpdate(takeAll(int128(int256(unit + 5)), true, 880000, 880000), -1, int256(unit + 5));
+        vm.revertToState(snapshot);
+        assertUpdate(takeAll(int128(int256(unit - 1)), true, 880000, 880000), 0, int256(unit - 1));
+        assertEq(head(false, 880000).remaining(), 10);
+    }
+
+    function test_exactInput_isNotSpentOnAFarLevelItCannotAfford() public {
+        // one wei rests far above the market, where a unit of token0 costs about 1e26 token1
+        ask(alice, 0, 0, 500e18);
+        ask(carol, 0, 600000, 1);
+        assertGt(costOf(false, 600000, 1), 500e18);
+
+        // a wide window fills the level it can afford and keeps the rest of the input
+        assertUpdate(take(1000e18, true, 0, MAX_LEVEL), -500e18, 500e18);
+        assertEq(head(false, 600000).remaining(), 1);
+
+        // and with nothing affordable in the window it spends nothing, in either direction of the scan
+        assertUpdate(take(1000e18, true, MIN_LEVEL, MAX_LEVEL), 0, 0);
+        bid(carol, 0, -600000, 1);
+        assertUpdate(take(1000e18, false, MAX_LEVEL, MIN_LEVEL), 0, 0);
+
+        // the makers are owed everything the book holds
+        (uint128 saved0, uint128 saved1) = savedBalances();
+        assertEq(saved0, 1);
+        assertEq(saved1, 500e18 + 1);
+
+        // consumeAll gives the rest of the input to the book at a level inside the window, however far: it is
+        // for takers that bound the window and check their output
+        assertUpdate(takeAll(1000e18, true, 0, 5), 0, 0);
+        ask(alice, 0, 0, 500e18);
+        uint256 snapshot = vm.snapshotState();
+        assertUpdate(takeAll(1000e18, true, 0, 5), -500e18, 500e18);
+        vm.revertToState(snapshot);
+        assertUpdate(takeAll(1000e18, true, 0, MAX_LEVEL), -500e18, 1000e18);
+    }
+
+    function test_exactInput_endsAtTheFirstLevelItCannotAfford() public {
+        // one unit of token0 costs up to 4 token1 at level 11000 and up to 5 at level 13900
+        ask(alice, 0, 11000, 2);
+        ask(bob, 0, 13900, 5);
+        assertEq(costOf(false, 11000, 1), 4);
+        assertEq(costOf(false, 13900, 1), 5);
+        assertEq(costOf(false, 11000, 2), 7);
+
+        uint256 snapshot = vm.snapshotState();
+
+        // 2 units cost 7 and the 3 left cannot pay for a unit at the level just filled
+        assertUpdate(take(10, true, 11000, 13900), -2, 7);
+        vm.revertToState(snapshot);
+        assertUpdate(takeAll(10, true, 11000, 13900), -2, 10);
+        vm.revertToState(snapshot);
+
+        // 4 left can pay for one there but not at the next live level
+        assertUpdate(take(11, true, 11000, 13900), -2, 7);
+        vm.revertToState(snapshot);
+        assertUpdate(takeAll(11, true, 11000, 13900), -2, 11);
+        vm.revertToState(snapshot);
+
+        // 5 left buy one unit at the next live level, in either mode
+        assertUpdate(take(12, true, 11000, 13900), -3, 12);
+        vm.revertToState(snapshot);
+        assertUpdate(takeAll(12, true, 11000, 13900), -3, 12);
+        assertEq(head(false, 13900).remaining(), 4);
     }
 
     function test_exactInput_partialWhenWindowExhausted() public {
@@ -398,21 +501,113 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         assertEq(proceeds(bob, 0, false), 0);
     }
 
-    function test_makerCannotJoinTheHeadWhileACohortIsQueued() public {
-        // 1 wei is filled, bob queues, and then alice's partial cancel absorbs the 1 wei fill, which leaves the
-        // head with remaining == total again
+    function test_aPartialCancelDoesNotReopenAFilledHead() public {
+        // 1 wei is filled and bob queues. Alice's partial cancel must not absorb the 1 wei fill
         ask(alice, 0, 0, 100e18);
         take(-1, false, 0, 0);
         ask(bob, 0, 0, 100e18);
         ask(alice, 0, 0, 40e18);
 
-        assertEq(head(false, 0).total(), head(false, 0).remaining());
+        assertEq(head(false, 0).total(), head(false, 0).remaining() + 1);
         assertTrue(head(false, 0).hasQueued());
+        assertEq(unfilled(alice, 0, false), 40e18);
+        assertEq(proceeds(alice, 0, false), 1);
 
         // carol must not jump ahead of bob
         ask(carol, 0, 0, 100e18);
         assertEq(limitOrders.orderState(address(carol), 0, t0, t1, false).cohort(), 1);
         assertEq(queued(false, 0), 200e18);
+    }
+
+    function test_aMemberCancelDoesNotReopenAFilledHead() public {
+        // carol's wei is in the head with alice when a taker closes it with 1 wei
+        ask(carol, 0, 0, 1);
+        ask(alice, 0, 0, 100e18);
+        take(-1, false, 0, 0);
+
+        // carol's share of the fill and of the remainder both round to nothing, and the fill stays recorded
+        assertUpdate(ask(carol, 0, 0, 0), 0, 0);
+        assertEq(head(false, 0).total(), 100e18);
+        assertEq(head(false, 0).remaining(), 100e18 - 1);
+        assertEq(proceeds(alice, 0, false), 1);
+
+        // so carol's next order queues behind alice instead of sharing her fills
+        ask(carol, 0, 0, 900e18);
+        assertEq(limitOrders.orderState(address(carol), 0, t0, t1, false).cohort(), 1);
+        take(-50e18, false, 0, 0);
+        assertEq(proceeds(alice, 0, false), 50e18 + 1);
+        assertEq(proceeds(carol, 0, false), 0);
+        assertEq(unfilled(carol, 0, false), 900e18);
+    }
+
+    function test_dustCancelsNeverUnfillAnotherOrder() public {
+        ask(carol, 0, 0, 1000);
+        ask(alice, 0, 0, 100e18);
+        take(-300, false, 0, 0);
+
+        uint256 aliceProceeds = proceeds(alice, 0, false);
+        uint256 aliceUnfilled = unfilled(alice, 0, false);
+
+        // carol takes her order out one unit of unfilled size at a time
+        for (uint256 i = 0; i < 400; i++) {
+            uint112 carolUnfilled = unfilled(carol, 0, false);
+            if (carolUnfilled == 0) break;
+            ask(carol, 0, 0, carolUnfilled - 1);
+
+            assertGe(proceeds(alice, 0, false), aliceProceeds, "the filled size of alice never shrinks");
+            assertLe(unfilled(alice, 0, false), aliceUnfilled, "the unfilled size of alice never grows");
+            aliceProceeds = proceeds(alice, 0, false);
+            aliceUnfilled = unfilled(alice, 0, false);
+            assertLt(head(false, 0).remaining(), head(false, 0).total(), "the head stays closed");
+        }
+        ask(carol, 0, 0, 0);
+
+        assertGe(proceeds(alice, 0, false), 299);
+        assertLt(head(false, 0).remaining(), head(false, 0).total());
+
+        // everything owed is covered once everyone leaves
+        ask(alice, 0, 0, 0);
+        (uint128 saved0, uint128 saved1) = savedBalances();
+        assertLe(saved0, 1000);
+        assertLe(saved1, 300);
+    }
+
+    function test_cancelThatLeavesNothingUnfilledExhaustsTheCohort() public {
+        ask(alice, 0, 0, 60);
+        ask(bob, 0, 0, 40);
+        take(-99, false, 0, 0);
+        ask(carol, 0, 0, 500);
+        // one unit remains of 100, which rounds to nothing for either maker
+        assertEq(unfilled(alice, 0, false), 0);
+        assertEq(unfilled(bob, 0, false), 0);
+        assertEq(proceeds(alice, 0, false), 59);
+        assertEq(proceeds(bob, 0, false), 39);
+
+        // bob's exit takes the last unit out of the cohort, which makes alice fully filled and promotes carol
+        assertUpdate(ask(bob, 0, 0, 0), 0, -39);
+        assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(1, false, 500, 500)));
+        assertEq(queued(false, 0), 0);
+        assertTrue(isLive(false, 0));
+        assertEq(proceeds(alice, 0, false), 60);
+        assertUpdate(ask(alice, 0, 0, 0), 0, -60);
+
+        // the takers paid for 99 and the makers were paid 99
+        (uint128 saved0, uint128 saved1) = savedBalances();
+        assertEq(saved0, 501);
+        assertEq(saved1, 0);
+    }
+
+    function test_cancelThatLeavesNothingUnfilledClearsALevelWithoutAQueue() public {
+        ask(alice, 0, 0, 60);
+        ask(bob, 0, 0, 40);
+        take(-99, false, 0, 0);
+
+        assertUpdate(ask(bob, 0, 0, 0), 0, -39);
+        assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(1, false, 0, 0)));
+        assertFalse(isLive(false, 0));
+        // nothing is left to take
+        assertUpdate(take(-1, false, 0, 0), 0, 0);
+        assertUpdate(ask(alice, 0, 0, 0), 0, -60);
     }
 
     function test_queuedCohortIsPromotedWhenTheHeadIsFullyCancelled() public {
@@ -615,10 +810,28 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         // refunded, and 5 - ceil(5 * 12 / 17) = 1 counted as filled
         assertUpdate(ask(alice, 0, 0, 3), -3, -1);
         assertEq(limitOrders.orderState(address(alice), 0, t0, t1, false).size(), 5);
-        // the cohort keeps the dust, so the remainder can exceed the request by 1
+        // the cohort gives up ceil(5 * 12 / 17) = 4, so the dust belongs to nobody and the filled 5 stay filled
         assertEq(head(false, 0).total(), 12);
-        assertEq(head(false, 0).remaining(), 9);
+        assertEq(head(false, 0).remaining(), 8);
         assertEq(unfilled(alice, 0, false), 3);
+        assertEq(unfilled(bob, 0, false), 4);
+    }
+
+    function test_set_reducePartlyFilledOrderCanRestOneLessThanAsked() public {
+        ask(alice, 0, 0, 3);
+        ask(bob, 0, 0, 1);
+        take(-2, false, 0, 0);
+        // the cohort holds 4 of which 2 remain: alice has floor(3 * 2 / 4) = 1 unfilled
+        assertEq(unfilled(alice, 0, false), 1);
+
+        // resting 1 needs a size of ceil(1 * 4 / 2) = 2, so 1 of her size exits and the cohort gives up
+        // ceil(1 * 2 / 4) = 1, which leaves her floor(2 * 1 / 3) = 0
+        assertUpdate(ask(alice, 0, 0, 1), 0, 0);
+        assertEq(limitOrders.orderState(address(alice), 0, t0, t1, false).size(), 2);
+        assertEq(head(false, 0).total(), 3);
+        assertEq(head(false, 0).remaining(), 1);
+        assertEq(unfilled(alice, 0, false), 0);
+        assertEq(proceeds(alice, 0, false), 1);
     }
 
     // ---------------------------------------------------------------- books
@@ -655,7 +868,8 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         alice.set(NATIVE_TOKEN_ADDRESS, t1, 0, createSetParameters(false, 0, 2 ether));
         assertEq(address(alice).balance, balanceBefore - 2 ether);
 
-        PoolBalanceUpdate update = taker.take(NATIVE_TOKEN_ADDRESS, t1, createTakeParameters(-1 ether, false, 0, 0));
+        PoolBalanceUpdate update =
+            taker.take(NATIVE_TOKEN_ADDRESS, t1, createTakeParameters(-1 ether, false, 0, 0, false));
         assertUpdate(update, -1 ether, 1 ether);
 
         update = alice.set(NATIVE_TOKEN_ADDRESS, t1, 0, createSetParameters(false, 0, 0));
@@ -668,17 +882,119 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
     function test_logs() public {
         SetParameters params = createSetParameters(false, 3, 100e18);
         vm.recordLogs();
-        alice.set(t0, t1, bytes32(uint256(42)), params);
+        PoolBalanceUpdate placed = alice.set(t0, t1, bytes32(uint256(42)), params);
         bytes memory data = _onlyBookLog();
-        assertEq(data, abi.encodePacked(address(alice), t0, t1, bytes32(uint256(42)), params));
-        assertEq(data.length, 124);
+        assertEq(
+            data,
+            abi.encodePacked(
+                address(alice), t0, t1, bytes32(uint256(42)), params, createSetResult(true, 0, 0, 0), placed
+            )
+        );
+        assertEq(data.length, 188);
 
-        TakeParameters takeParams = createTakeParameters(-40e18, false, 0, 5);
+        TakeParameters takeParams = createTakeParameters(-40e18, false, 0, 5, false);
         vm.recordLogs();
         PoolBalanceUpdate update = taker.take(t0, t1, takeParams);
         data = _onlyBookLog();
         assertEq(data, abi.encodePacked(t0, t1, takeParams, update));
         assertEq(data.length, 104);
+    }
+
+    function test_logs_setResultOfEveryKindOfOperation() public {
+        bytes32 salt = bytes32(uint256(7));
+        ask(alice, salt, 3, 100e18);
+        ask(carol, 0, 3, 100e18);
+        take(-50e18, false, 3, 3);
+        ask(bob, salt, 3, 30e18);
+
+        // a reduction in place of a partly filled order: the head gives up the unfilled share of what exits
+        vm.recordLogs();
+        PoolBalanceUpdate update = ask(alice, salt, 3, 60e18);
+        assertEq(
+            _onlyBookLog(),
+            abi.encodePacked(
+                address(alice),
+                t0,
+                t1,
+                salt,
+                createSetParameters(false, 3, 60e18),
+                createSetResult(false, 3, 15e18, 5e18),
+                update
+            )
+        );
+
+        // a move: everything left of the order exits its level and the size is placed at the new one
+        vm.recordLogs();
+        update = ask(alice, salt, 4, 10e18);
+        assertEq(
+            _onlyBookLog(),
+            abi.encodePacked(
+                address(alice),
+                t0,
+                t1,
+                salt,
+                createSetParameters(false, 4, 10e18),
+                createSetResult(true, 3, 60e18, 20e18),
+                update
+            )
+        );
+
+        // a queued order that is cancelled
+        vm.recordLogs();
+        update = ask(bob, salt, 3, 0);
+        assertEq(
+            _onlyBookLog(),
+            abi.encodePacked(
+                address(bob),
+                t0,
+                t1,
+                salt,
+                createSetParameters(false, 3, 0),
+                createSetResult(false, 3, 30e18, 0),
+                update
+            )
+        );
+
+        // a fully filled order that is collected and placed again in one batch, and a missing order
+        take(-10e18, false, 4, 4);
+        bytes memory operations = bytes.concat(
+            LimitOrdersLib.encodeOperation(salt, createSetParameters(false, 4, 0)),
+            LimitOrdersLib.encodeOperation(salt, createSetParameters(false, 4, 10e18)),
+            LimitOrdersLib.encodeOperation(bytes32(uint256(99)), createSetParameters(true, -2, 0))
+        );
+        vm.recordLogs();
+        update = alice.setBatch(t0, t1, operations);
+        assertEq(
+            _onlyBookLog(),
+            abi.encodePacked(
+                abi.encodePacked(address(alice), t0, t1),
+                abi.encodePacked(salt, createSetParameters(false, 4, 0), createSetResult(false, 4, 0, 10e18)),
+                abi.encodePacked(salt, createSetParameters(false, 4, 10e18), createSetResult(true, 0, 0, 0)),
+                abi.encodePacked(
+                    bytes32(uint256(99)), createSetParameters(true, -2, 0), createSetResult(false, 0, 0, 0)
+                ),
+                update
+            )
+        );
+    }
+
+    function test_logs_carryOnlyTheDefinedFieldsOfTheParameters(uint256 dirt) public {
+        SetParameters setParams = createSetParameters(false, 3, 100e18);
+        TakeParameters takeParams = createTakeParameters(-40e18, false, 0, 5, false);
+        bytes32 dirtySet = SetParameters.unwrap(setParams) | bytes32(dirt << 137);
+        bytes32 dirtyTake = TakeParameters.unwrap(takeParams) | bytes32((dirt << 178) >> 128);
+
+        vm.recordLogs();
+        bytes memory result = alice.forwardRawAndSettle(t0, t1, abi.encode(t0, t1, bytes32(0), dirtySet));
+        assertEq(
+            _onlyBookLog(),
+            abi.encodePacked(address(alice), t0, t1, bytes32(0), setParams, createSetResult(true, 0, 0, 0), result)
+        );
+
+        vm.recordLogs();
+        result = taker.forwardRawAndSettle(t0, t1, abi.encode(t0, t1, dirtyTake));
+        assertEq(_onlyBookLog(), abi.encodePacked(t0, t1, takeParams, result));
+        assertEq(head(false, 3).remaining(), 60e18);
     }
 
     function test_logs_aTakeThatFillsNothingLogsNothing() public {
@@ -714,7 +1030,7 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
     }
 
     function test_revert_tokensNotSorted() public {
-        bytes32 params = TakeParameters.unwrap(createTakeParameters(1, false, 0, 0));
+        bytes32 params = TakeParameters.unwrap(createTakeParameters(1, false, 0, 0, false));
 
         vm.expectRevert(ILimitOrders.TokensNotSorted.selector);
         taker.forwardRaw(abi.encode(t1, t0, params));
@@ -752,6 +1068,24 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
 
         vm.expectRevert(ILimitOrders.InvalidPayloadLength.selector);
         taker.forwardRaw(payload);
+    }
+
+    function test_revert_invalidPayloadLength_libraryRejectsOperationsOfAnyOtherLength(uint256 length) public {
+        length = bound(length, 0, 1024);
+        vm.assume(length == 0 || length % 64 != 0);
+
+        vm.expectRevert(ILimitOrders.InvalidPayloadLength.selector);
+        alice.setBatch(t0, t1, new bytes(length));
+    }
+
+    function test_revert_invalidPayloadLength_setBatchOf32BytesIsNotATake() public {
+        ask(alice, 0, 0, 10e18);
+
+        // 32 bytes of operations after the two tokens have the length of a take
+        bytes memory operations = abi.encodePacked(createTakeParameters(-1e18, false, 0, 0, false));
+        vm.expectRevert(ILimitOrders.InvalidPayloadLength.selector);
+        bob.setBatch(t0, t1, operations);
+        assertEq(head(false, 0).remaining(), 10e18);
     }
 
     function test_revert_set_invalidLevel() public {
@@ -801,57 +1135,79 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         ask(carol, 0, 0, 1);
     }
 
-    function test_revert_cohortOverflow_takeExhaustingTheLastCohort() public {
+    function test_cohortOverflow_levelRetiresWhenATakeUsesTheLastNumber() public {
         ask(alice, 0, 0, 10e18);
-        _setCohort(false, 0, MAX_COHORT);
+        ask(carol, 0, 1, 10e18);
+        _setCohort(false, 0, MAX_COHORT - 1);
 
-        // the last cohort can be filled but not exhausted
+        // exhausting the last cohort that can have members never reverts, also in a sweep past the level
         take(-9e18, false, 0, 0);
-        vm.expectRevert(ILimitOrders.CohortOverflow.selector);
-        take(-1e18, false, 0, 0);
+        assertUpdate(take(-2e18, false, 0, 1), -2e18, int256(1e18 + costOf(false, 1, 1e18)));
+        assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(uint32(MAX_COHORT), false, 0, 0)));
+        assertFalse(isLive(false, 0));
 
-        // and its makers can still cancel
-        assertUpdate(ask(alice, 0, 0, 0), -1e18, -9e18);
-        assertEq(head(false, 0).cohort(), MAX_COHORT);
+        // alice is paid in full
+        assertUpdate(ask(alice, 0, 0, 0), 0, -10e18);
+
+        // the level takes no more orders, on that side only
+        vm.expectRevert(ILimitOrders.CohortOverflow.selector);
+        ask(bob, 0, 0, 1);
+        bid(bob, 0, 0, 1e18);
+
+        // and takes pass over it
+        assertUpdate(take(-1e18, false, -5, 5), -1e18, int256(costOf(false, 1, 1e18)));
     }
 
-    function test_revert_cohortOverflow_takeExhaustingTwoCohorts() public {
+    function test_cohortOverflow_levelRetiresWhenATakeExhaustsTwoCohorts() public {
+        ask(alice, 0, 0, 10e18);
+        _setCohort(false, 0, MAX_COHORT - 2);
+        take(-1e18, false, 0, 0);
+        ask(bob, 0, 0, 10e18);
+        assertEq(limitOrders.orderState(address(bob), 0, t0, t1, false).cohort(), MAX_COHORT - 1);
+
+        // exhausting both cohorts lands on the last number
+        assertUpdate(take(-20e18, false, 0, 0), -19e18, 19e18);
+        assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(uint32(MAX_COHORT), false, 0, 0)));
+        assertEq(queued(false, 0), 0);
+        assertFalse(isLive(false, 0));
+
+        assertUpdate(ask(alice, 0, 0, 0), 0, -10e18);
+        assertUpdate(ask(bob, 0, 0, 0), 0, -10e18);
+        vm.expectRevert(ILimitOrders.CohortOverflow.selector);
+        ask(bob, 0, 0, 1);
+    }
+
+    function test_revert_cohortOverflow_queueingBehindTheLastCohortWithMembers() public {
         ask(alice, 0, 0, 10e18);
         _setCohort(false, 0, MAX_COHORT - 1);
         take(-1e18, false, 0, 0);
-        ask(bob, 0, 0, 10e18);
-        assertEq(limitOrders.orderState(address(bob), 0, t0, t1, false).cohort(), MAX_COHORT);
 
-        // exhausting both cohorts would need a cohort number past the maximum
+        // a cohort queued here would get the last number, and every promotion relies on a number after it
         vm.expectRevert(ILimitOrders.CohortOverflow.selector);
-        take(-19e18, false, 0, 0);
+        ask(bob, 0, 0, 10e18);
 
-        // exhausting only the first promotes the last cohort
-        take(-10e18, false, 0, 0);
-        assertEq(head(false, 0).cohort(), MAX_COHORT);
-        assertEq(head(false, 0).remaining(), 9e18);
+        // one number earlier it can still queue
+        _setCohort(false, 0, MAX_COHORT - 2);
+        ask(bob, 0, 0, 10e18);
+        assertEq(limitOrders.orderState(address(bob), 0, t0, t1, false).cohort(), MAX_COHORT - 1);
     }
 
-    function test_revert_cohortOverflow_queueingBehindTheLastCohort() public {
+    function test_cohortOverflow_levelRetiresWhenACancelUsesTheLastNumber() public {
         ask(alice, 0, 0, 10e18);
-        _setCohort(false, 0, MAX_COHORT);
+        _setCohort(false, 0, MAX_COHORT - 1);
         take(-1e18, false, 0, 0);
 
-        // a cohort queued behind the last one could never be promoted
-        vm.expectRevert(ILimitOrders.CohortOverflow.selector);
-        ask(bob, 0, 0, 10e18);
-
-        // alice can leave, and the level keeps the last number because nothing refers to it any more
+        // the last maker can always leave
         assertUpdate(ask(alice, 0, 0, 0), -9e18, -1e18);
         assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(uint32(MAX_COHORT), false, 0, 0)));
         assertFalse(isLive(false, 0));
 
-        // so the level stays usable: makers join the last cohort and leave it
-        ask(bob, 0, 0, 10e18);
-        assertEq(limitOrders.orderState(address(bob), 0, t0, t1, false).cohort(), MAX_COHORT);
-        take(-4e18, false, 0, 0);
-        assertUpdate(ask(bob, 0, 0, 0), -6e18, -4e18);
-        assertEq(head(false, 0).cohort(), MAX_COHORT);
+        vm.expectRevert(ILimitOrders.CohortOverflow.selector);
+        ask(alice, 0, 0, 10e18);
+
+        // a batch that would place at the retired level reverts as a whole, and other levels are unaffected
+        ask(alice, 0, 1, 10e18);
+        assertUpdate(take(-1e18, false, 0, 1), -1e18, int256(costOf(false, 1, 1e18)));
     }
 
     function _setCohort(bool isToken1, int24 level, uint256 cohort) private {
@@ -867,7 +1223,11 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         StorageSlot orderSlot =
             LimitOrdersStorageLayout.orderSlot(address(alice), 0, LimitOrdersStorageLayout.bookId(t0, t1), isToken1);
         bytes32 order = vm.load(address(limitOrders), StorageSlot.unwrap(orderSlot));
-        vm.store(address(limitOrders), StorageSlot.unwrap(orderSlot), order | bytes32(cohort << 136));
+        vm.store(
+            address(limitOrders),
+            StorageSlot.unwrap(orderSlot),
+            (order & bytes32(uint256(type(uint136).max))) | bytes32(cohort << 136)
+        );
     }
 
     function test_revert_amountOverflow_take() public {
@@ -878,8 +1238,8 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         vm.expectRevert(ILimitOrders.AmountOverflow.selector);
         take(-1, false, MAX_LEVEL, MAX_LEVEL);
 
-        // an exact input cannot afford a unit there, so it buys nothing rather than reverting
-        assertUpdate(take(type(int128).max, true, MAX_LEVEL, MAX_LEVEL), 0, type(int128).max);
+        // an exact input cannot afford a unit there, so it buys and spends nothing rather than reverting
+        assertUpdate(take(type(int128).max, true, MAX_LEVEL, MAX_LEVEL), 0, 0);
 
         // the maker can always cancel
         assertUpdate(ask(alice, 0, MAX_LEVEL, 0), -10, 0);
@@ -918,16 +1278,16 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         vm.revertToState(snapshot);
 
         // reducing to her whole entitlement keeps ceil(1 * 1001 / 2) = 501 of her size and settles the other 499,
-        // none of which is refunded and 498 of which counts as filled
+        // none of which is refunded and 498 of which counts as filled. The cohort gives up 1 for the slice
         assertUpdate(ask(alice, 0, 0, 1), 0, -498);
-        assertEq(unfilled(alice, 0, false), 1);
+        assertEq(unfilled(alice, 0, false), 0);
         PoolBalanceUpdate rest = ask(alice, 0, 0, 0);
 
         // receipts are negative deltas, so the slices together receive no more than the single cancellation
         assertGe(int256(rest.delta0()), int256(atOnce.delta0()));
         assertGe(int256(rest.delta1()) - 498, int256(atOnce.delta1()));
         assertUpdate(atOnce, -1, -998);
-        assertUpdate(rest, -1, -499);
+        assertUpdate(rest, 0, -500);
     }
 
     // ---------------------------------------------------------------- gas bound
@@ -1077,7 +1437,9 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
     }
 
     /// @dev An exact input at any level never pays less than the fill costs and never more than the input
-    function test_exactInputConservation(uint112 size, uint128 input, int24 level, bool isToken1) public {
+    function test_exactInputConservation(uint112 size, uint128 input, int24 level, bool isToken1, bool consumeAll)
+        public
+    {
         level = int24(bound(level, MIN_LEVEL, MAX_LEVEL));
         size = uint112(bound(size, 1, type(uint112).max));
         input = uint128(bound(input, 1, uint128(type(int128).max)));
@@ -1086,7 +1448,8 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         alice.set(t0, t1, 0, createSetParameters(isToken1, level, size));
 
         // an exact input of the buy token of the side
-        PoolBalanceUpdate taken = take(int128(input), !isToken1, level, level);
+        PoolBalanceUpdate taken =
+            taker.take(t0, t1, createTakeParameters(int128(input), !isToken1, level, level, consumeAll));
         uint256 paid = uint256(int256(isToken1 ? taken.delta0() : taken.delta1()));
         uint256 bought = uint256(-int256(isToken1 ? taken.delta1() : taken.delta0()));
 
@@ -1094,11 +1457,11 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         assertEq(bought, FixedPointMathLib.min(affordable, size), "buys all it can afford");
         assertLe(paid, input, "never pays more than the input");
         assertGe(paid, costOf(isToken1, level, bought), "never pays less than the fill costs");
-        // the input is consumed in full unless the level ran out with enough left to buy more
-        if (affordable <= size || input - costOf(isToken1, level, bought) < costOf(isToken1, level, 1)) {
+        // the input is consumed in full only if that was asked for and what is left cannot buy one more unit
+        if (consumeAll && input - costOf(isToken1, level, bought) < costOf(isToken1, level, 1)) {
             assertEq(paid, input, "consumes the whole input");
         } else {
-            assertEq(paid, costOf(isToken1, level, bought), "pays only for the fill when the window runs out");
+            assertEq(paid, costOf(isToken1, level, bought), "pays only for the fill otherwise");
         }
 
         PoolBalanceUpdate exit = alice.set(t0, t1, 0, createSetParameters(isToken1, level, 0));

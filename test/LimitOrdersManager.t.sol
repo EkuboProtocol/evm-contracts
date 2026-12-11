@@ -199,10 +199,12 @@ contract LimitOrdersManagerTest is BaseLimitOrdersTest {
 
         // an approved operator can
         manager.approve(stranger, id);
+        // the fuzzer also tries addresses that already hold tokens
+        uint256 balanceBefore = token0.balanceOf(stranger);
         vm.prank(stranger);
         (uint128 refund,) = manager.cancel(id, t0, t1, false, stranger);
         assertEq(refund, 100e18);
-        assertEq(token0.balanceOf(stranger), 100e18);
+        assertEq(token0.balanceOf(stranger) - balanceBefore, 100e18);
     }
 
     function test_transferringTheNftTransfersTheOrder() public {
@@ -225,7 +227,7 @@ contract LimitOrdersManagerTest is BaseLimitOrdersTest {
         manager.set{value: 2 ether}(id, NATIVE_TOKEN_ADDRESS, t1, createSetParameters(false, 0, 2 ether));
         assertEq(address(manager).balance, 0);
 
-        taker.take(NATIVE_TOKEN_ADDRESS, t1, createTakeParameters(-0.5 ether, false, 0, 0));
+        taker.take(NATIVE_TOKEN_ADDRESS, t1, createTakeParameters(-0.5 ether, false, 0, 0, false));
 
         (uint128 refund, uint128 proceeds) = manager.cancel(id, NATIVE_TOKEN_ADDRESS, t1, false, recipient);
         assertEq(refund, 1.5 ether);

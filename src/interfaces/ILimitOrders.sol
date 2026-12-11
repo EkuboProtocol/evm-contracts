@@ -29,6 +29,10 @@ import {IForwardee} from "./IFlashAccountant.sol";
 ///        - anything else: the order is settled in full and the requested size is placed at the back of the level
 ///      Refunds, proceeds and deposits of the whole batch are netted.
 ///
+///      A partly filled cohort is shared in proportion to size, and each share is rounded down. An order that
+///      leaves at once therefore gets back, as refund plus filled size, at least its size minus 1, whatever other
+///      makers did before. Each slice an order leaves in can lose 1 more.
+///
 ///      Amounts are supported up to type(int128).max per token per call, the range of Core's debt. A take or a set
 ///      batch whose net amount of either token is larger reverts with AmountOverflow and can be split. The one
 ///      thing that cannot be split is the payout of a fully filled order, so a maker must not rest a size whose

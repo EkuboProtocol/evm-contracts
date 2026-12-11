@@ -171,8 +171,9 @@ contract LimitOrdersManagerTest is BaseLimitOrdersTest {
     }
 
     function test_onlyTheOwnerOrApprovedCanActOnAnOrder(address stranger) public {
-        // the zero address passes as the approved address of a token nobody is approved for, but never sends a call
-        vm.assume(stranger != address(this) && stranger != address(0));
+        // the zero address passes as the approved address of a token nobody is approved for, but never sends a call,
+        // and a withdrawal to Core, which holds the tokens, does not change its balance
+        vm.assume(stranger != address(this) && stranger != address(0) && stranger != address(core));
         uint256 id = manager.mintAndSet(t0, t1, createSetParameters(false, 5, 100e18));
         SetParameters cancelParams = createSetParameters(false, 5, 0);
 

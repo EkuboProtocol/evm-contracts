@@ -10,6 +10,10 @@ import {SetParameters} from "../types/setParameters.sol";
 ///      LimitOrders order owned by the manager with the NFT's id as the salt.
 ///      Tokens owed are taken from the caller, with the native token paid from the manager's balance, i.e. from
 ///      msg.value. Refunds and proceeds are sent to the recipient.
+///
+///      As in the other NFT managers, native token sent in excess of what a call pays stays in the manager, where
+///      anyone can claim it with refundNativeToken: batch the refund in the same multicall. Burning an NFT does not
+///      cancel its orders, and only the original minter can mint the same id again, so cancel the orders first.
 interface ILimitOrdersManager is IBaseNonfungibleToken {
     /// @notice Thrown when the ids and parameters of a batch differ in length or are empty
     error InvalidBatch();

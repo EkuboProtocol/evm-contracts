@@ -172,7 +172,8 @@ contract LimitOrdersDataFetcher is UsesCore, BaseLocker {
             // asks are visited in increasing order
             bool increasing = !isToken1;
 
-            // only the part of the window within the level range can hold orders
+            // Only the part of the window within the level range can hold orders. A window that starts past its
+            // limit is empty: the indices below are ordered as the levels are, so the loop does not run.
             if (increasing) {
                 if (startLevel < MIN_LEVEL) startLevel = MIN_LEVEL;
                 if (limitLevel > MAX_LEVEL) limitLevel = MAX_LEVEL;
@@ -180,7 +181,6 @@ contract LimitOrdersDataFetcher is UsesCore, BaseLocker {
                 if (startLevel > MAX_LEVEL) startLevel = MAX_LEVEL;
                 if (limitLevel < MIN_LEVEL) limitLevel = MIN_LEVEL;
             }
-            if (increasing ? startLevel > limitLevel : startLevel < limitLevel) return new int24[](0);
 
             uint256 index = LimitOrdersStorageLayout.levelIndex(startLevel);
             uint256 limitIndex = LimitOrdersStorageLayout.levelIndex(limitLevel);

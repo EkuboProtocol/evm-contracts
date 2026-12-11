@@ -572,6 +572,35 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         assertLe(saved1, 300);
     }
 
+    /// @dev Rounding costs an order at most one unit of its size in total, however many other makers exit
+    function test_otherMakersExitsCostAnOrderAtMostOneUnit() public {
+        // alice rests 5 orders of size 7 and carol 6 of size 1 in one cohort, and takers fill half of it
+        for (uint256 i = 0; i < 5; i++) {
+            ask(alice, bytes32(i), 0, 7);
+        }
+        for (uint256 i = 0; i < 6; i++) {
+            ask(carol, bytes32(i), 0, 1);
+        }
+        take(-20, false, 0, 0);
+        assertEq(LevelHead.unwrap(head(false, 0)), LevelHead.unwrap(createLevelHead(0, false, 41, 21)));
+
+        // each exit of carol is paid nothing, and can move a unit of alice's orders from unfilled to nothing
+        for (uint256 j = 0; j < 6; j++) {
+            assertUpdate(ask(carol, bytes32(j), 0, 0), 0, 0);
+            for (uint256 i = 0; i < 5; i++) {
+                // at level 0 the price is 1, so the proceeds are the filled size
+                assertGe(unfilled(alice, bytes32(i), false) + proceeds(alice, bytes32(i), false), 6, "all but one");
+                assertGe(proceeds(alice, bytes32(i), false), 3, "the filled size never shrinks");
+            }
+        }
+
+        // every order of alice gets back all but one unit, as refund and proceeds together
+        for (uint256 i = 0; i < 5; i++) {
+            PoolBalanceUpdate update = ask(alice, bytes32(i), 0, 0);
+            assertGe(-int256(update.delta0()) - int256(update.delta1()), 6, "all but one unit");
+        }
+    }
+
     function test_cancelThatLeavesNothingUnfilledExhaustsTheCohort() public {
         ask(alice, 0, 0, 60);
         ask(bob, 0, 0, 40);

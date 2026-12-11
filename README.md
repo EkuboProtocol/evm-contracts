@@ -83,6 +83,6 @@ See the [full license](./LICENSE).
 ## Links
 
 - **Website**: [ekubo.org](https://ekubo.org)
-- **Documentation**: [docs.ekubo.org](https://docs.ekubo.org)
+- **Documentation**: [ekubo.org/docs](https://ekubo.org/docs/)
 - **Discord**: [discord.ekubo.org](https://discord.ekubo.org)
 - **Twitter**: [@EkuboProtocol](https://x.com/EkuboProtocol)

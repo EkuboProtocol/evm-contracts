@@ -1,6 +1,6 @@
 {
   "lockAndExecuteVirtualOrders max cost": "2338520",
-  "lockAndExecuteVirtualOrders switch sell direction": "37934",
+  "lockAndExecuteVirtualOrders switch sell direction": "40434",
   "mintAndIncreaseSellAmount(first order)": "249674",
   "mintAndIncreaseSellAmount(second order)": "131991",
   "swap and executeVirtualOrders double sided": "140482",

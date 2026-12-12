@@ -68,7 +68,7 @@ These are useful for integrating or extending the functionality of Ekubo Protoco
 
 ## Solidity compilation on `next`
 
-All profiles use **Foundry v1.8.7** and standalone **Solar v0.3.1**:
+All profiles use **Foundry v1.10.1** and standalone **Solar v0.3.1**:
 
 ```bash
 forge build --offline
@@ -76,8 +76,9 @@ forge test --offline --gas-snapshot-check=true
 ```
 
 Install Solar v0.3.1 from the [official release](https://github.com/paradigmxyz/solar/releases/tag/v0.3.1)
-and put its binary **before Foundry's directory on `PATH`**. Foundry v1.8.7's
-bundled Solar reports v0.2.0 and cannot compile this project's assembly. The
+and put its binary **before Foundry's directory on `PATH`**, so the compiler
+stays pinned even when Foundry's bundled Solar changes (Foundry releases before
+v1.10.1 bundle a Solar that cannot compile this project's assembly). The
 CI workflows pin and verify the standalone Linux binary and use Solar for
 builds, script simulation and tests. Gas baselines live in `snapshots/`; update
 them with `forge test --offline --gas-snapshot-emit=true`, then review the diff.

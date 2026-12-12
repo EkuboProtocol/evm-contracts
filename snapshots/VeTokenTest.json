@@ -1,13 +1,13 @@
 {
-  "VeToken#extendStake": "42624",
-  "VeToken#increaseStakeAmount": "31908",
-  "VeToken#mergeStakes": "32455",
-  "VeToken#splitStake": "69722",
+  "VeToken#extendStake": "45124",
+  "VeToken#increaseStakeAmount": "39408",
+  "VeToken#mergeStakes": "34955",
+  "VeToken#splitStake": "72222",
   "VeToken#stake": "146606",
   "VeToken#stakeId": "2683",
-  "VeToken#stakes": "5831",
-  "VeToken#tokenURI gas": "379379",
+  "VeToken#stakes": "8331",
+  "VeToken#tokenURI gas": "381879",
   "VeToken#transferFrom": "31102",
-  "VeToken#votingPower": "5489",
-  "VeToken#withdrawStake": "27599"
+  "VeToken#votingPower": "7989",
+  "VeToken#withdrawStake": "35099"
 }

@@ -367,8 +367,9 @@ contract MEVCaptureV21 is IMEVCaptureV21, BaseExtension, BaseForwardee, ExposedS
         bool isToken1 = params.isToken1();
         // mirrored coordinates: the swap always moves toward larger values
         int256 a = increasing ? anchor : -anchor;
-        int128 sum0;
-        int128 sum1;
+        // S3: accumulated in 256 bits and range-checked once at the end, see below
+        int256 sum0;
+        int256 sum1;
 
         {
             // the toward call ends at or before the true anchor: floor when approaching from below, ceil from above
@@ -382,11 +383,14 @@ contract MEVCaptureV21 is IMEVCaptureV21, BaseExtension, BaseForwardee, ExposedS
                 SqrtRatio limit = increasing ? anchorSqrtRatio.min(userLimit) : anchorSqrtRatio.max(userLimit);
                 PoolBalanceUpdate update;
                 (update, stateAfter) = _coreSwap(poolKey, params, limit, remaining, params.minFee());
-                sum0 = update.delta0();
-                sum1 = update.delta1();
-                remaining -= isToken1 ? sum1 : sum0;
+                unchecked {
+                    sum0 = update.delta0();
+                    sum1 = update.delta1();
+                    // Core consumes at most the requested amount, with its sign, so this stays between 0 and `remaining`
+                    remaining -= int128(isToken1 ? sum1 : sum0);
+                }
                 if (remaining == 0 || limit == userLimit || stateAfter.sqrtRatio() != limit) {
-                    return (createPoolBalanceUpdate(sum0, sum1), stateAfter);
+                    return (update, stateAfter);
                 }
                 // N1: the away loop starts from the same rounded sqrt ratio the toward call ended at
                 sqrtRatio = limit;
@@ -429,11 +433,13 @@ contract MEVCaptureV21 is IMEVCaptureV21, BaseExtension, BaseForwardee, ExposedS
 
             PoolBalanceUpdate update;
             (update, stateAfter) = _coreSwap(poolKey, params, limit, remaining, fee > minFee ? fee : minFee);
-            // S3: checked int128 sums
-            sum0 += update.delta0();
-            sum1 += update.delta1();
-            remaining -= isToken1 ? update.delta1() : update.delta0();
             unchecked {
+                int256 delta0 = update.delta0();
+                int256 delta1 = update.delta1();
+                sum0 += delta0;
+                sum1 += delta1;
+                // Core consumes at most the requested amount, with its sign, so this stays between 0 and `remaining`
+                remaining -= int128(isToken1 ? delta1 : delta0);
                 n++;
             }
 
@@ -445,7 +451,17 @@ contract MEVCaptureV21 is IMEVCaptureV21, BaseExtension, BaseForwardee, ExposedS
             }
         }
 
-        return (createPoolBalanceUpdate(sum0, sum1), stateAfter);
+        // S3: every Core call moves each token in the same direction (the specified delta has the sign of the amount, the
+        // calculated delta the opposite sign), so the partial sums are monotone and checking the final sums is equivalent
+        // to checked int128 additions after every call
+        if (sum0 != int128(sum0) || sum1 != int128(sum1)) {
+            assembly ("memory-safe") {
+                mstore(0, 0x4e487b71)
+                mstore(0x20, 0x11)
+                revert(0x1c, 0x24)
+            }
+        }
+        return (createPoolBalanceUpdate(int128(sum0), int128(sum1)), stateAfter);
     }
 
     function handleForwardData(Locker, bytes memory data) internal override returns (bytes memory result) {

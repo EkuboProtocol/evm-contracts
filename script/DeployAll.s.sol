@@ -23,6 +23,9 @@ import {PoolKeyIndex} from "../src/PoolKeyIndex.sol";
 import {ZeroSeedLaunch, zeroSeedLaunchCallPoints} from "../src/extensions/ZeroSeedLaunch.sol";
 import {ZeroSeedLaunchPeriphery} from "../src/ZeroSeedLaunchPeriphery.sol";
 import {IZeroSeedLaunch} from "../src/interfaces/extensions/IZeroSeedLaunch.sol";
+import {LimitOrders} from "../src/LimitOrders.sol";
+import {LimitOrdersDataFetcher} from "../src/lens/LimitOrdersDataFetcher.sol";
+import {ILimitOrders} from "../src/interfaces/ILimitOrders.sol";
 
 address constant DETERMINISTIC_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
@@ -228,6 +231,21 @@ contract DeployAll is Script {
             DEPLOYMENT_SALT,
             0x52378E3Cf26554bc83bBA4fa9ADe6d70Cfa23921,
             "ZeroSeedLaunchPeriphery"
+        );
+
+        (address limitOrdersAddress,) = deployIfNeeded(
+            abi.encodePacked(type(LimitOrders).creationCode, abi.encode(core)),
+            DEPLOYMENT_SALT,
+            0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A,
+            "LimitOrders"
+        );
+        deployIfNeeded(
+            abi.encodePacked(
+                type(LimitOrdersDataFetcher).creationCode, abi.encode(core, ILimitOrders(limitOrdersAddress))
+            ),
+            DEPLOYMENT_SALT,
+            0xBd22604F2714A24646a583AFf3B2Ffc88d15e6d6,
+            "LimitOrdersDataFetcher"
         );
 
         vm.stopBroadcast();

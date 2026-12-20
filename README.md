@@ -58,6 +58,15 @@ These are useful for integrating or extending the functionality of Ekubo Protoco
 - **`extensions/MEVCapture.sol`**: MEV capture and redistribution mechanism
 - **`extensions/Ve33.sol`**: ve(3,3)-style extension. See [user guide](./docs/ve33-user-guide.md) and [architecture notes](./docs/ve-integrated-extension.md).
 
+### Limit Order Book
+
+An onchain limit order book that is not a pool or an extension. It has no parameters and no fee, holds no tokens, and is used only through `Core.forward`: the tokens of every book stay in Core as the book's saved balances.
+
+- **`LimitOrders.sol`**: One book per token pair with a price level every 100 ticks. Takers fill a window of levels; makers place, move, reduce and cancel orders with a single `set` operation
+- **`LimitOrdersManager.sol`**: Limit order management as NFTs
+- **`lens/LimitOrdersDataFetcher.sol`**: Best live level, depth and take quotes for a book. `getBestLevels` and `getDepth` scan the whole level range, at least 18.6 million gas, which is more than some RPC endpoints allow a call: read the range in windows with `getDepthInRange`
+- **`libraries/LimitOrdersLib.sol`**: Forwarding helpers for lockers and typed storage reads
+
 ### Utility Contracts
 
 - **`Incentives.sol`**: Enables efficiently delivering multiple airdrops

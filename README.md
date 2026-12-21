@@ -68,7 +68,7 @@ These are useful for integrating or extending the functionality of Ekubo Protoco
 
 ## Solidity compilation on `next`
 
-All profiles use **Foundry v1.10.1** and standalone **Solar v0.3.1**:
+All profiles use **Foundry v1.11.0** and standalone **Solar v0.3.1**:
 
 ```bash
 forge build --offline

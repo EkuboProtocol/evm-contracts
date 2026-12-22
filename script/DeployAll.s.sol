@@ -130,7 +130,7 @@ contract DeployAll is Script {
             abi.encodePacked(type(TWAMM).creationCode, abi.encode(core)),
             DEPLOYMENT_SALT,
             twammCallPoints(),
-            0xd47f1B1eDCfEaBb08F6eBd8FC337c27E636C75BA,
+            0xd4cd3cE1ae9B5C5bf52Efa1c034CD5e3dEB5a3fd,
             "TWAMM"
         );
         TWAMM twamm = TWAMM(twammAddress);
@@ -169,7 +169,7 @@ contract DeployAll is Script {
         deployIfNeeded(
             abi.encodePacked(type(TWAMMDataFetcher).creationCode, abi.encode(core, twamm)),
             DEPLOYMENT_SALT,
-            0xDEFe25E56a7891CC4c0E1401879f3dC81F1Cc4A6,
+            0x71d18B28fe350c8F8f484a87C0BFEE2f50D9b75A,
             "TWAMMDataFetcher"
         );
         deployIfNeeded(
@@ -194,14 +194,14 @@ contract DeployAll is Script {
             abi.encodePacked(type(BoostedFees).creationCode, abi.encode(core, true)),
             DEPLOYMENT_SALT,
             boostedFeesCallPoints(true),
-            0xd4B54d0ca6979Da05F25895E6e269E678ba00f9e,
+            0xD4e81269356428E98810fcDaaF65a5c1c79DEf09,
             "BoostedFees(concentrated)"
         );
         deployExtension(
             abi.encodePacked(type(BoostedFees).creationCode, abi.encode(core, false)),
             DEPLOYMENT_SALT,
             boostedFeesCallPoints(false),
-            0x948b9C2C99718034954110cB61a6e08e107745f9,
+            0x94D3e451E7F0039402666721397a79ab5a2d38F2,
             "BoostedFees(stableswap)"
         );
         deployIfNeeded(
@@ -213,7 +213,7 @@ contract DeployAll is Script {
         deployIfNeeded(
             abi.encodePacked(type(BoostedFeesDataFetcher).creationCode, abi.encode(core)),
             DEPLOYMENT_SALT,
-            0x50DabB063ab0B62a33abf49f1357f0981cec241F,
+            0x886E45D7270A624cf19Bcc45AB9d09CDd54442CB,
             "BoostedFeesDataFetcher"
         );
 

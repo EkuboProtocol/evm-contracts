@@ -1455,4 +1455,61 @@ contract OrdersTest is BaseOrdersTest {
         advanceTime(2000);
         twamm.lockAndExecuteVirtualOrders(poolKey);
     }
+
+    /// @dev The pool holds 1e14 token0 and 1000 token1 (both 18 decimals), so liquidity is about 3.2e26. When an order
+    /// that sells 1 unit of token0 per second is executed every second, e**x is within 2**-64 of 1. exp2 truncates that to
+    /// 0, so without the handling of small exponents in computeNextSqrtRatio the price does not move, and the dust order
+    /// receives everything that the opposite order sells.
+    function test_dustOrder_doesNotCaptureOppositeOrder_highLiquidity() public {
+        (uint256 dustProceeds, uint256 oppositeProceeds, uint256 oppositeSold) =
+            _runDustOrder({reserve0: 1e32, reserve1: 1000e18, tick: -25328449, sellAmount1PerSecond: 1.3e14});
+
+        assertLt(dustProceeds, oppositeSold / 10_000, "dust order receives less than 0.01%");
+        assertApproxEqRel(oppositeProceeds, oppositeSold * 1e11, 0.001e18, "opposite order receives the pool price");
+    }
+
+    /// @dev Same as above with 1e6 token0, L = 3.2e22
+    function test_dustOrder_doesNotCaptureOppositeOrder_ordinaryLiquidity() public {
+        (uint256 dustProceeds, uint256 oppositeProceeds, uint256 oppositeSold) =
+            _runDustOrder({reserve0: 1e24, reserve1: 1000e18, tick: -6907759, sellAmount1PerSecond: 1.3e14});
+
+        assertLt(dustProceeds, oppositeSold / 10_000, "dust order receives less than 0.01%");
+        assertApproxEqRel(oppositeProceeds, oppositeSold * 1000, 0.001e18, "opposite order receives the pool price");
+    }
+
+    function _runDustOrder(uint128 reserve0, uint128 reserve1, int32 tick, uint112 sellAmount1PerSecond)
+        private
+        returns (uint256 dustProceeds, uint256 oppositeProceeds, uint256 oppositeSold)
+    {
+        vm.warp(256);
+        PoolKey memory poolKey = createTwammPool({fee: 0, tick: tick});
+        createPosition(poolKey, MIN_TICK, MAX_TICK, reserve0, reserve1);
+        token0.approve(address(orders), type(uint256).max);
+        token1.approve(address(orders), type(uint256).max);
+
+        OrderKey memory dustKey = OrderKey({
+            token0: poolKey.token0,
+            token1: poolKey.token1,
+            config: createOrderConfig({_fee: 0, _isToken1: false, _startTime: 256, _endTime: 512})
+        });
+        OrderKey memory oppositeKey = OrderKey({
+            token0: poolKey.token0,
+            token1: poolKey.token1,
+            config: createOrderConfig({_fee: 0, _isToken1: true, _startTime: 256, _endTime: 512})
+        });
+
+        oppositeSold = uint256(sellAmount1PerSecond) * 256;
+        (uint256 oppositeId,) =
+            orders.mintAndIncreaseSellAmount(oppositeKey, sellAmount1PerSecond * 256, type(uint112).max);
+        (uint256 dustId,) = orders.mintAndIncreaseSellAmount(dustKey, 256, type(uint112).max);
+
+        // anyone can execute virtual orders in every block
+        for (uint256 i = 0; i < 256; i++) {
+            advanceTime(1);
+            twamm.lockAndExecuteVirtualOrders(poolKey);
+        }
+
+        dustProceeds = orders.collectProceeds(dustId, dustKey, address(this));
+        oppositeProceeds = orders.collectProceeds(oppositeId, oppositeKey, address(this));
+    }
 }

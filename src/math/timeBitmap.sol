@@ -65,19 +65,14 @@ function searchForNextInitializedTime(
 ) view returns (uint256 nextTime, bool isInitialized) {
     unchecked {
         nextTime = fromTime;
-        while (!isInitialized && nextTime != untilTime) {
+        while (nextTime != untilTime) {
             uint256 nextValid = nextValidTime(lastVirtualOrderExecutionTime, nextTime);
-            // if there is no valid time after the given nextTime, just return untilTime
-            if (nextValid == 0) {
-                nextTime = untilTime;
-                isInitialized = false;
-                break;
-            }
+            // Skip the bitmap read unless nextValid is in [1, untilTime].
+            // The zero sentinel wraps to uint256.max on subtraction.
+            if (nextValid - 1 >= untilTime) return (untilTime, false);
             (nextTime, isInitialized) = findNextInitializedTime(slot, nextValid);
-            if (nextTime > untilTime) {
-                nextTime = untilTime;
-                isInitialized = false;
-            }
+            if (nextTime > untilTime) return (untilTime, false);
+            if (isInitialized) return (nextTime, true);
         }
     }
 }

@@ -239,6 +239,32 @@ contract TimeBitmapTest is Test {
         }
     }
 
+    function test_searchForNextInitializedTime_skipsWordBeyondCutoff() public {
+        TimeBitmap tbm = new TimeBitmap();
+        // The next valid time is the first bit of the next word.
+        tbm.flip(65536);
+
+        vm.record();
+        (uint256 time, bool initialized) = tbm.search(65534, 65534, 65535);
+        (bytes32[] memory reads,) = vm.accesses(address(tbm));
+        assertEq(reads.length, 0);
+        assertEq(time, 65535);
+        assertFalse(initialized);
+
+        (time, initialized) = tbm.search(65534, 65534, 65536);
+        assertEq(time, 65536);
+        assertTrue(initialized);
+    }
+
+    function test_searchForNextInitializedTime_noValidTimeLeft() public {
+        TimeBitmap tbm = new TimeBitmap();
+        tbm.flip(0);
+
+        (uint256 time, bool initialized) = tbm.search(0, type(uint32).max - 1, type(uint32).max);
+        assertEq(time, type(uint32).max);
+        assertFalse(initialized);
+    }
+
     function test_searchForNextInitializedTime() public {
         TimeBitmap tbm = new TimeBitmap();
 

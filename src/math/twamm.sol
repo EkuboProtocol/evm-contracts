@@ -82,6 +82,12 @@ function computeSqrtSaleRatio(uint256 saleRateToken0, uint256 saleRateToken1) pu
     }
 }
 
+/// @dev Below this base 2 exponent (2**-32 as a 64.64 number), e**x is computed as 1 + x instead of with exp2.
+/// @dev x < 2**-32, so the terms that are left out are less than 2**-33 relative to the price movement, while the
+/// truncation of exp2 to 64 fractional bits is up to about 2**-31 relative to the price movement at this exponent, and
+/// reaches 100% as the exponent approaches 0
+uint256 constant SMALL_EXPONENT_LIMIT = 0x100000000;
+
 /// @dev Computes the next sqrt ratio according to the state of the TWAMM for a fixed sale rate
 /// @dev Assumes both sale rates are != 0 and <= type(uint112).max
 /// @dev Assumes liquidity is <= type(uint128).max
@@ -122,7 +128,17 @@ function computeNextSqrtRatio(
                 // if the exponent is larger than this value (64), the exponent term dominates and the result is approximately the sell ratio
                 sqrtRatioNext = toSqrtRatio(sqrtSaleRatio, roundUp);
             } else {
-                int256 ePowExponent = int256(uint256(exp2(uint128(exponent))) << 64);
+                int256 ePowExponent;
+                if (exponent < SMALL_EXPONENT_LIMIT) {
+                    // exp2 only has 64 fractional bits, which is not enough to represent the price movement here, so we
+                    // use e**x = 1 + x with 128 fractional bits, where x = 2 * t * sqrtSaleRate / liquidity.
+                    // 1 + x <= e**x, so the result is still rounded towards the current price.
+                    // 112 + 32 + 97 bits, cannot overflow (1 for the doubling, and 96 to go from 32 to 128 fractional bits)
+                    ePowExponent =
+                        int256((1 << 128) + FixedPointMathLib.rawDiv((sqrtSaleRate * timeElapsed) << 97, liquidity));
+                } else {
+                    ePowExponent = int256(uint256(exp2(uint128(exponent))) << 64);
+                }
 
                 uint256 sqrtRatioNextFixed = FixedPointMathLib.fullMulDiv(
                     sqrtSaleRatio, FixedPointMathLib.dist(ePowExponent, c), FixedPointMathLib.abs(ePowExponent + c)

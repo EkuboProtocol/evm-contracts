@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {
     computeSaleRate,
     computeNextSqrtRatio,
+    SMALL_EXPONENT_LIMIT,
     computeC,
     computeAmountFromSaleRate,
     computeSqrtSaleRatio,
@@ -366,5 +367,63 @@ contract TwammMathTest is Test {
                 assertEq(sqrtRatioNext.toFixed(), toSqrtRatio(sqrtSaleRatio, true).toFixed());
             }
         }
+    }
+
+    /// @dev e**x is at most 1 unit of 2**-64 above 1 in this case, which exp2 truncates to 0. The price used to not move
+    /// at all, and the whole of amount1 went to the token0 sellers.
+    function test_computeNextSqrtRatio_smallExponent_priceMoves() public pure {
+        // the exponent is 1.99 units of 2**-64
+        assertApproxEqAbs(_fractionSwappedE6(1e25, 1, 1.4e11), 1e6, 10);
+        // 2.96 units, about half of the amount used to be swapped
+        assertApproxEqAbs(_fractionSwappedE6(1e25, 1, 3.1e11), 1e6, 10);
+        // 53.2 units, 97.6% of the amount used to be swapped
+        assertApproxEqAbs(_fractionSwappedE6(1e25, 1, 1e14), 1e6, 10);
+        // lower liquidity was not affected
+        assertApproxEqAbs(_fractionSwappedE6(1e21, 1, 3.1e11), 1e6, 10);
+    }
+
+    /// @dev The two ways to compute e**x agree where one takes over from the other
+    function test_computeNextSqrtRatio_smallExponentLimit_isContinuous() public pure {
+        // the exponent is sqrt(amount0 * amount1) * 12392656037 * 2**32 / liquidity when the time elapsed is 1
+        uint256 amount = 1e18;
+        uint256 liquidityAtLimit = (amount * 12392656037 << 32) / SMALL_EXPONENT_LIMIT;
+
+        // 3 token1 per token0, so 2/3 of token1 is swapped
+        uint256 above = _fractionSwappedE6(liquidityAtLimit * 999_999 / 1e6, amount, 3 * amount);
+        uint256 below = _fractionSwappedE6(liquidityAtLimit * 2, amount, 3 * amount);
+        assertApproxEqAbs(above, 666_666, 1);
+        assertApproxEqAbs(below, 666_666, 1);
+    }
+
+    /// @dev For small price movements the pool receives the amount1 that is not matched with amount0 at the pool price, for
+    /// any liquidity
+    function test_computeNextSqrtRatio_smallExponent_fuzz(uint256 liquidity, uint256 amount0, uint256 amount1)
+        public
+        pure
+    {
+        liquidity = bound(liquidity, 1e18, 1e30);
+        // the price movement must be representable by the SqrtRatio type and small enough for the pool price to be constant
+        uint256 maxAmount = liquidity / 1e8;
+        amount1 = bound(amount1, liquidity / 1e11, maxAmount);
+        // at a price of 1, token1 is in excess
+        amount0 = bound(amount0, 1, amount1 / 2);
+
+        uint256 expected = (amount1 - amount0) * 1e6 / amount1;
+        assertApproxEqAbs(_fractionSwappedE6(liquidity, amount0, amount1), expected, 5);
+    }
+
+    /// @dev Sells amount0 and amount1 at a price of 1, and returns the share of amount1 that the pool receives in units of
+    /// 1e-6
+    function _fractionSwappedE6(uint256 liquidity, uint256 amount0, uint256 amount1) private pure returns (uint256) {
+        uint256 next = computeNextSqrtRatio({
+                sqrtRatio: toSqrtRatio(1 << 128, false),
+                liquidity: liquidity,
+                saleRateToken0: amount0 << 32,
+                saleRateToken1: amount1 << 32,
+                timeElapsed: 1,
+                fee: 0
+            }).toFixed();
+        // amount1 = liquidity * (sqrtRatioNext - sqrtRatio)
+        return ((next - (1 << 128)) * liquidity / amount1 * 1e6) >> 128;
     }
 }

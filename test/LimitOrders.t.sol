@@ -1280,6 +1280,75 @@ contract LimitOrdersTest is BaseLimitOrdersTest {
         assertUpdate(take(type(int128).min, false, MIN_LEVEL, MIN_LEVEL), -int256(uint256(type(uint112).max)), 1);
     }
 
+    function test_take_costOfExactlyInt128MaxIsSupported() public {
+        // a level whose price is about 2**100, so that the largest affordable fill costs just under type(int128).max
+        int24 high = 693147;
+        uint256 maxAmount = uint256(uint128(type(int128).max));
+        uint112 highSize = uint112(FixedPointMathLib.fullMulDiv(maxAmount, Q128, price(false, high)));
+        uint256 highCost = costOf(false, high, highSize);
+        assertLe(highCost, maxAmount);
+
+        // one unit at level 0 costs exactly one, so the rest of the int128 range is filled there
+        assertEq(price(false, 0), Q128);
+        uint112 lowSize = uint112(maxAmount - highCost);
+        assertGt(lowSize, 0);
+
+        ask(alice, 0, 0, lowSize);
+        ask(bob, 0, high, highSize);
+
+        assertUpdate(
+            take(-int128(uint128(lowSize) + highSize), false, 0, high),
+            -(int256(uint256(lowSize)) + int256(uint256(highSize))),
+            type(int128).max
+        );
+        assertFalse(isLive(false, 0));
+        assertFalse(isLive(false, high));
+    }
+
+    function test_revert_amountOverflow_set_proceedsCanBeNettedAgainstADeposit() public {
+        int24 high = 693147;
+        uint256 maxAmount = uint256(uint128(type(int128).max));
+        // the most a single take can buy at this level, and an order two units larger
+        uint112 perTake = uint112(FixedPointMathLib.fullMulDiv(maxAmount, Q128, price(false, high)));
+        uint112 size = perTake + 2;
+
+        ask(alice, 0, high, size);
+        // two takes fill the order, each paying no more than an int128 holds
+        take(-int128(uint128(perTake)), false, high, high);
+        take(-2, false, high, high);
+        assertFalse(isLive(false, high));
+
+        uint256 owed = proceeds(alice, 0, false);
+        assertEq(owed, proceedsOf(false, high, size));
+        assertGt(owed, maxAmount);
+
+        // the payout alone does not fit in the update, so the batch reverts instead of truncating it
+        vm.expectRevert(ILimitOrders.AmountOverflow.selector);
+        ask(alice, 0, high, 0);
+        assertEq(proceeds(alice, 0, false), owed);
+
+        // the range applies to the net of the batch: a bid deposit of the excess brings it back within range
+        uint112 deposit = uint112(owed - maxAmount);
+        uint256 balanceBefore = token1.balanceOf(address(alice));
+        assertUpdate(
+            alice.setBatch(
+                t0,
+                t1,
+                bytes.concat(
+                    LimitOrdersLib.encodeOperation(0, createSetParameters(false, high, 0)),
+                    LimitOrdersLib.encodeOperation(bytes32(uint256(1)), createSetParameters(true, 0, deposit))
+                )
+            ),
+            0,
+            -int256(maxAmount)
+        );
+        assertEq(LimitOrderState.unwrap(limitOrders.orderState(address(alice), 0, t0, t1, false)), bytes32(0));
+
+        // and the deposit comes back in full, so the maker receives exactly what the order was owed
+        assertUpdate(bid(alice, bytes32(uint256(1)), 0, 0), 0, -int256(uint256(deposit)));
+        assertEq(token1.balanceOf(address(alice)) - balanceBefore, owed);
+    }
+
     // ---------------------------------------------------------------- irreversibility
 
     function test_fillIsNotReversedByAnOppositeTrade() public {

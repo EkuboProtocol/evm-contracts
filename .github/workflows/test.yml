@@ -9,6 +9,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   FOUNDRY_PROFILE: ci
 
@@ -20,25 +24,33 @@ jobs:
     name: Foundry project
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
-      # The two toolchains are independent of each other; halmos is installed
-      # after the group because it needs uv on PATH.
-      - parallel:
-          - name: Install Foundry
-            uses: foundry-rs/foundry-toolchain@v1
-            with:
-              version: v1.8.3
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
 
-          - name: Install the latest version of uv
-            uses: astral-sh/setup-uv@v6
+      # Restore compiler artifacts together with Forge's dependency graph.
+      # Forge checks source changes itself. Never cache test results, gas
+      # snapshots, fuzz failures or broadcast files.
+      - name: Restore incremental Forge build
+        uses: actions/cache@v6
+        with:
+          path: |
+            out
+            cache/solidity-files-cache.json
+          key: forge-v1-${{ runner.arch }}-${{ hashFiles('.github/workflows/test.yml', 'foundry.toml', 'remappings.txt', 'foundry.lock') }}-${{ hashFiles('**/*.sol') }}
+          restore-keys: |
+            forge-v1-${{ runner.arch }}-${{ hashFiles('.github/workflows/test.yml', 'foundry.toml', 'remappings.txt', 'foundry.lock') }}-
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
 
       - name: Install halmos
-        run: |
-          # install the latest version of halmos for the current user and add it to PATH
-          uv tool install --python 3.12 halmos
+        run: uv tool install --python 3.12 halmos==0.3.3
 
       - name: Show Forge version
         run: |

@@ -113,6 +113,24 @@ contract LimitOrdersManagerTest is BaseLimitOrdersTest {
         );
     }
 
+    function test_collect_ofABidPaysToken0AndKeepsItsLevel() public {
+        uint256 id = manager.mintAndSet(t0, t1, createSetParameters(true, -5, 100e18));
+        take(-40e18, true, -5, -5);
+
+        uint256 earned = proceedsOf(true, -5, 40e18);
+        uint256 balance1Before = token1.balanceOf(address(this));
+        assertEq(manager.collect(id, t0, t1, true, recipient), earned);
+        assertEq(token0.balanceOf(recipient), earned);
+        assertEq(token1.balanceOf(recipient), 0);
+        assertEq(token1.balanceOf(address(this)), balance1Before);
+
+        // the unfilled size rests again at the level it was placed at
+        (int24 level, uint112 unfilled, uint256 remainingProceeds) = manager.getOrderInfo(id, t0, t1, true);
+        assertEq(level, -5);
+        assertEq(unfilled, 60e18);
+        assertEq(remainingProceeds, 0);
+    }
+
     function test_collect_withNothingToCollectKeepsThePlace() public {
         uint256 id = manager.mintAndSet(t0, t1, createSetParameters(false, 0, 100e18));
         bytes32 before = LimitOrderState.unwrap(limitOrders.orderState(address(manager), bytes32(id), t0, t1, false));
@@ -168,6 +186,27 @@ contract LimitOrdersManagerTest is BaseLimitOrdersTest {
 
         vm.expectRevert(ILimitOrdersManager.InvalidBatch.selector);
         manager.setMany(new uint256[](0), t0, t1, new SetParameters[](0), recipient);
+    }
+
+    function test_setMany_checksEveryId() public {
+        uint256 own = manager.mintAndSet(t0, t1, createSetParameters(false, 5, 1e18));
+        uint256 other = manager.mintAndSet(t0, t1, createSetParameters(false, 5, 2e18));
+        manager.transferFrom(address(this), recipient, other);
+
+        // owning the first order of a batch does not authorize the others
+        uint256[] memory ids = new uint256[](2);
+        ids[0] = own;
+        ids[1] = other;
+        SetParameters[] memory params = new SetParameters[](2);
+        params[0] = createSetParameters(false, 5, 0);
+        params[1] = createSetParameters(false, 5, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(BaseNonfungibleToken.NotUnauthorizedForToken.selector, address(this), other)
+        );
+        manager.setMany(ids, t0, t1, params, address(this));
+
+        (, uint112 unfilled,) = manager.getOrderInfo(other, t0, t1, false);
+        assertEq(unfilled, 2e18);
     }
 
     function test_onlyTheOwnerOrApprovedCanActOnAnOrder(address stranger) public {
